@@ -54,6 +54,7 @@ Set-Location cs-inv-wifi
 - **屏幕与按键**　下载后用浏览器打开[操作手册](esp32_modbus_panel/docs/逆变器屏幕使用说明.html)或[深浅主题预览](esp32_modbus_panel/docs/panel-ui-baseline.html)。预览使用 320 × 240 主机渲染画面和模拟数据。
 - **电池通信**　先确认面板读到的电池协议，再核对网关向逆变器提供的派能 RS485 应答，最后查看逆变器读回状态。参见 [BMS 接线与设置](esp32_modbus_panel/docs/modbus-0.6.58-bms.md)。
 - **并机诊断**　参见 [6KU 并机概览](esp32_modbus_panel/docs/modbus-0.6.59-parallel.md)和[站号搜索](esp32_modbus_panel/docs/modbus-0.6.63-deep-scan.md)。
+- **主控远程升级**　[0.6.76 联调说明](esp32_modbus_panel/docs/modbus-0.6.76-cvte.md)列出适用机型、版本填写方式和升级后回读步骤。文中的镜像大小和 SHA-256 仅对应当次联调包。自行构建时请单独校验产物。
 - **Home Assistant**　在「辅助设置 → Home Assistant」开启只读服务，将[配置模板](esp32_modbus_panel/docs/home-assistant-30s.yaml)中的地址改成面板 IP。模板每 30 秒读取 10 项数据，服务默认关闭，仅用于可信局域网。
 
 ## 直连控制器能力
