@@ -16,8 +16,10 @@ void sntp_sync_init(void)
     esp_sntp_setservername(0, "ntp.aliyun.com");
     esp_sntp_setservername(1, "pool.ntp.org");
     esp_sntp_init();
+#ifndef PANEL_USB_UNIFIED_RELEASE
     setenv("TZ", "CST-8", 1);
     tzset();
+#endif
 }
 
 bool sntp_sync_is_synced(void) { return s_synced; }

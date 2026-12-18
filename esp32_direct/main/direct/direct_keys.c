@@ -1,5 +1,8 @@
 #include "direct_keys.h"
 #include "direct_buzzer.h"
+#ifdef PANEL_USB_RTU
+#include "direct_panel.h"
+#endif
 #ifdef PANEL_FULL_DIRECT
 #include "panel_sound.h"
 #endif
@@ -21,13 +24,13 @@ typedef struct {
     uint32_t timestamp_ms;
 } key_event_t;
 
-static int read_bs818a(uint16_t *raw)
+static int read_bs818a(uint16_t *raw, bool poll)
 {
-    if (gpio_get_level(CONFIG_DIRECT_KEY_DATA_PIN)) return DIRECT_KEY_NO_FRAME;
+    if (!poll && gpio_get_level(CONFIG_DIRECT_KEY_DATA_PIN)) return DIRECT_KEY_NO_FRAME;
     uint16_t frame = 0;
     /* One ~800us frame; interrupts must not stretch the chip's clock phases. */
     taskENTER_CRITICAL(&s_scan_mux);
-    if(gpio_get_level(CONFIG_DIRECT_KEY_DATA_PIN)){
+    if(!poll && gpio_get_level(CONFIG_DIRECT_KEY_DATA_PIN)){
         taskEXIT_CRITICAL(&s_scan_mux);
         return DIRECT_KEY_NO_FRAME;
     }
@@ -51,12 +54,19 @@ static void keys_task(void *arg)
     TickType_t wake = xTaskGetTickCount();
     uint32_t next_scan=0,last_health=0,last_frame_log=0,frames=0,valid=0,bad=0,events=0;
     uint16_t last_raw=0;bool had_raw=false;
-    ESP_LOGI(TAG,"KEY_SCAN started: hardware quiet=200ms; confirm/back press only; directions repeat");
+    ESP_LOGI(TAG,"KEY_SCAN started: post-touch=%ums; confirm/back press only; directions repeat",(unsigned)direct_key_scan_interval(DIRECT_KEY_ENTER));
     for (;;) {
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if((int32_t)(now_ms-next_scan)>=0){
             uint16_t raw=0;
-            int sample=read_bs818a(&raw);
+#ifdef PANEL_FULL_DIRECT
+            /* DAT only signals a change. Read the current key state during the
+             * reset chord so the hold threshold is checked even with DAT high. */
+            const bool poll=state.held==DIRECT_KEY_LCD_RESET;
+#else
+            const bool poll=false;
+#endif
+            int sample=read_bs818a(&raw,poll);
             next_scan=now_ms+direct_key_scan_interval(sample);
             if(sample!=DIRECT_KEY_NO_FRAME){
                 frames++;
@@ -69,6 +79,9 @@ static void keys_task(void *arg)
             }
             uint8_t key = direct_key_update(&state,sample,now_ms);
             key_event_t event = {.key = key, .press = state.press_edge, .timestamp_ms = now_ms};
+#ifdef PANEL_USB_RTU
+            if(key && state.press_edge)direct_panel_stalled_key(key,now_ms);
+#endif
 #ifdef PANEL_FULL_DIRECT
             if(key){
 #else
@@ -86,7 +99,11 @@ static void keys_task(void *arg)
 #else
                 if(state.press_edge)direct_buzzer_pulse();
 #endif
+#ifdef PANEL_FULL_DIRECT
+                ESP_LOGI(TAG,"KEY_EVENT key=%u queued=%u",key,queued);
+#else
                 ESP_LOGW(TAG,"KEY_EVENT key=%u queued=%u",key,queued);
+#endif
                 if(!queued)ESP_LOGW(TAG,"Key event queue full; event %u dropped",key);
             }
         }
@@ -127,8 +144,21 @@ esp_err_t direct_keys_init(void)
         vQueueDelete(s_events); s_events = NULL;
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "BS818A CLK=%d DAT=%d, 16bit LSB, 25us, quiet=200ms, direction repeat=200ms", clk, dat);
+    ESP_LOGI(TAG, "BS818A CLK=%d DAT=%d, 16bit LSB, 25us, direction repeat=200ms", clk, dat);
     return ESP_OK;
+}
+
+bool direct_keys_pending(void)
+{
+    return s_events && uxQueueMessagesWaiting(s_events)>0;
+}
+
+void direct_keys_wait_ms(uint32_t timeout_ms)
+{
+    const TickType_t ticks=pdMS_TO_TICKS(timeout_ms);
+    key_event_t next;
+    if(s_events)(void)xQueuePeek(s_events,&next,ticks);
+    else vTaskDelay(ticks);
 }
 
 uint8_t direct_keys_get_event(void)

@@ -8,6 +8,7 @@ source = (root/'full/direct_poll.c').read_text(encoding='utf-8')
 task = source[source.index('static uint32_t bms_query_interval('):source.index('bool onlyread_sn_to_str(')]
 test = r'''
 #include "direct_protocol.h"
+#include <limits.h>
 #include "bms_bbj_frame.h"
 #include "panel_bms_protocol.h"
 #include <assert.h>
@@ -36,13 +37,15 @@ static unsigned clock_ms=100,queries,mode,rx_used,rx_length,pending_event,identi
 static unsigned flushes,measured_query,durations[12];static bool tx_active;
 static uint8_t receive[256],good[110];
 static atomic_uint s_bms_tick;
+static atomic_uint s_bms_failed_mode;
 #if !PANEL_BMS_DIAGNOSTIC
 static atomic_uint s_bms_mode;
-static atomic_uint s_bms_failed_mode;
 static atomic_uint s_bms_detection;
 panel_bms_detection_t panel_bms_detection(void){return atomic_load(&s_bms_detection);}
 static bool bms_protocol_save_locked(panel_bms_protocol_t protocol)
 {(void)protocol;assert(false);return false;}
+#define bms_jbd_a14_poll bms_csergy_poll
+#define bms_pylon_poll bms_csergy_poll
 static bool bms_csergy_poll(unsigned mode,direct_bms_measurement_t *sample)
 {(void)mode;(void)sample;assert(false);return false;}
 #endif
@@ -178,6 +181,7 @@ subprocess.run([str(exe)],check=True)
 # it accepts the response early without the diagnostic full-window policy.
 normal=test.replace('#define PANEL_BMS_DIAGNOSTIC 1','#define PANEL_BMS_DIAGNOSTIC 0')
 normal=normal.replace('#define ESP_LOGW log_line','#define ESP_LOGW(...) ((void)0)')
+normal=normal.replace('#define ESP_LOGI log_line','#define ESP_LOGI(...) ((void)0)')
 normal=normal.replace('#include "bms_diagnostics_runtime.inc"','''
 static void panel_mb_hex_head(const uint8_t *bytes,size_t count,char *out,size_t cap){(void)bytes;(void)count;assert(cap);out[0]=0;}
 static void bms_diag_tick(void){}

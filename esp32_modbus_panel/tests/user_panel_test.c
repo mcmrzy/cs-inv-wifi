@@ -9,7 +9,7 @@
 static panel_snapshot_t s;
 static void value(uint16_t reg,uint16_t raw){assert(panel_store(&s,reg,raw,1000));}
 int main(void){
- s.now_ms=1000;s.config=(panel_config_t){1,9600,0,PANEL_PROFILE_6KU};
+ s.now_ms=1000;s.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_6KU};
  value(0x42,3);value(0x150,4);
  panel_ui_t u;panel_ui_init(&u);u.page=PANEL_PAGE_SETTINGS;
  panel_command_t c;panel_view_t v;char text[64];
@@ -90,5 +90,25 @@ int main(void){
  assert(!panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && u.editing);
  assert(!panel_ui_key(&u,DIRECT_KEY_LEFT,&s,&c) && u.draft==7);
  assert(panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && c.address==0x4106 && c.value==7);
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+ /* The native BMS setting editor sends Pylon only after a user selection in standby or normal operation. */
+ value(0x42,2);value(0x0190,0);
+ panel_ui_init(&u);u.page=PANEL_PAGE_SETTINGS;u.setting_group=PANEL_SETTING_GROUP_BMS;
+ u.selected=(uint16_t)panel_setting_group_index(u.setting_group,0);
+ panel_ui_view(&u,&s,&v);assert(!strcmp(v.values[0],"关闭"));
+ assert(!panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && u.editing && u.draft==0);
+ assert(!panel_ui_key(&u,DIRECT_KEY_LEFT,&s,&c) && u.draft==2);
+ assert(!panel_ui_key(&u,DIRECT_KEY_LEFT,&s,&c) && u.draft==3);
+ assert(!panel_ui_key(&u,DIRECT_KEY_LEFT,&s,&c) && u.draft==4);
+ panel_ui_view(&u,&s,&v);assert(strstr(v.values[2],"PYL"));
+ assert(panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && c.address==0x411e && c.value==4);
+ value(0x42,5);
+ panel_ui_init(&u);u.page=PANEL_PAGE_SETTINGS;u.setting_group=PANEL_SETTING_GROUP_BMS;
+ u.selected=(uint16_t)panel_setting_group_index(u.setting_group,0);
+ assert(!panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && u.editing && !u.blocked);
+ value(0x42,7);
+ assert(!panel_ui_key(&u,DIRECT_KEY_LEFT,&s,&c));
+ assert(!panel_ui_key(&u,DIRECT_KEY_ENTER,&s,&c) && !u.pending);
+#endif
  puts("PASS user panel: deliberate unknown drafts, documented readbacks, units/enums, generator and stale edit");
 }

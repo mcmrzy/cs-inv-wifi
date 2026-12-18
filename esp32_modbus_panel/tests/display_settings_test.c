@@ -9,8 +9,8 @@ int main(void){
     assert(panel_feedback_beep_ms(PANEL_BEEP_NORMAL)==70);
     assert(panel_feedback_beep_ms(PANEL_BEEP_LONG)==70);
     assert(panel_feedback_beep_percent(PANEL_BEEP_OFF)==0);
-    assert(panel_feedback_beep_percent(PANEL_BEEP_LOW)==25);
-    assert(panel_feedback_beep_percent(PANEL_BEEP_MEDIUM)==60);
+    assert(panel_feedback_beep_percent(PANEL_BEEP_LOW)==6);
+    assert(panel_feedback_beep_percent(PANEL_BEEP_MEDIUM)==20);
     assert(panel_feedback_beep_percent(PANEL_BEEP_HIGH)==100);
     assert(!panel_display_should_sleep(59999,0,v,true,false));
     assert(panel_display_should_sleep(60000,0,v,true,false));

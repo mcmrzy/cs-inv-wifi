@@ -4,7 +4,11 @@
 #include <stdint.h>
 
 #define PANEL_MB_MAX 256U
-typedef struct { uint8_t data[PANEL_MB_MAX]; size_t used; } panel_mb_stream_t;
+typedef struct {
+    uint8_t data[PANEL_MB_MAX];
+    size_t used;
+    bool bad_crc; /* At least one complete matching candidate failed CRC. */
+} panel_mb_stream_t;
 typedef struct {
     uint8_t function, exception;
     uint16_t start, count, values[125];

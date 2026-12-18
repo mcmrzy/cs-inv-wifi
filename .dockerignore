@@ -1,0 +1,9 @@
+*
+!tools/
+!tools/sn_encoder.py
+!esp32_direct/
+!esp32_direct/tools/
+!esp32_direct/tools/**
+!esp32_direct/deploy/
+!esp32_direct/deploy/factory-web/
+!esp32_direct/deploy/factory-web/**

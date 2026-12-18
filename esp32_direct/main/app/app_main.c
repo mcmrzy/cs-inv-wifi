@@ -403,6 +403,7 @@ static void main_loop_task(void *arg)
     esp_task_wdt_add(xTaskGetCurrentTaskHandle());
 
     for (;;) {
+        ble_prov_poll();
         startup_deferred_tick();
         direct_panel_diagnostic_tick();
         /* Device identity is fixed locally in this build. */

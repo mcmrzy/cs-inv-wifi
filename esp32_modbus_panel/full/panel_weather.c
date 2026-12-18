@@ -14,7 +14,6 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mbedtls/ssl.h"
-#include "nvs.h"
 #include <errno.h>
 #include <math.h>
 #include <stdatomic.h>
@@ -29,15 +28,18 @@
 #ifndef CONFIG_PANEL_FORECAST_URL
 #define CONFIG_PANEL_FORECAST_URL "https://api.open-meteo.com/v1/forecast"
 #endif
-#ifndef CONFIG_PANEL_CITY_SEARCH_URL
-#define CONFIG_PANEL_CITY_SEARCH_URL "https://geocoding-api.open-meteo.com/v1/search"
+#ifdef ESP_PLATFORM
+#include "panel_servers.h"
+#define WEATHER_ENDPOINT(field,fallback) (panel_servers_active()->field[0]?panel_servers_active()->field:(fallback))
+#else
+#define WEATHER_ENDPOINT(field,fallback) (fallback)
 #endif
 
 enum { RESPONSE_MAX=4096, RESPONSE_CHUNK=512, REFRESH_MS=1800000, RETRY_MS=60000, RETRY_MAX_MS=900000, STALE_MS=7200000,
        SETTLE_MS=250, ADMIT_MS=1500, MIN_HEAP=36*1024, MIN_BLOCK=12*1024,
        BLE_RESTORE_HEAP=64*1024, BLE_RESTORE_ATTEMPTS=3, BLE_RECOVERY_MS=30000 };
 typedef struct {
-    char city[PANEL_WEATHER_CITY_BYTES], country[3];
+    char city[PANEL_WEATHER_CITY_BYTES];
     int32_t latitude_e6,longitude_e6;
 } weather_place_t;
 typedef struct {
@@ -49,16 +51,13 @@ typedef struct {
 static StaticSemaphore_t mutex_store;
 static SemaphoreHandle_t mutex;
 static panel_weather_snapshot_t view;
-static weather_place_t saved_city, ip_city, candidates[PANEL_WEATHER_CITIES];
-static nvs_handle_t prefs;
-static bool prefs_ready;
-static bool wifi_online, wanted=true, search_pending;
+static weather_place_t ip_city;
+static bool wifi_online, wanted=true, manual_fetch;
 static uint32_t retry_ms, last_fetch_ms, wifi_epoch;
 static uint32_t retry_delay_ms=RETRY_MS;
-static char search_name[33];
 static atomic_bool network_owned, worker_done;
 static atomic_uint release_ms;
-static bool mqtt_paused, awaiting_heap;
+static bool mqtt_paused, awaiting_heap, resume_deferred;
 static enum { BLE_UNCHANGED, BLE_SUSPENDED, BLE_SUSPEND_FAILED } weather_ble_state;
 static void *ble_restore_reserve;
 static unsigned ble_restore_failures;
@@ -87,9 +86,9 @@ static bool place_valid(const weather_place_t *place)
         place->longitude_e6>=-180000000 && place->longitude_e6<=180000000;
 }
 
-static bool read_place(cJSON *obj,const char *name,weather_place_t *out)
+static bool read_place(cJSON *obj,weather_place_t *out)
 {
-    const cJSON *city=cJSON_GetObjectItemCaseSensitive(obj,name);
+    const cJSON *city=cJSON_GetObjectItemCaseSensitive(obj,"city");
     const cJSON *lat=cJSON_GetObjectItemCaseSensitive(obj,"latitude");
     const cJSON *lon=cJSON_GetObjectItemCaseSensitive(obj,"longitude");
     if(!cJSON_IsString(city) || !city->valuestring[0] || strlen(city->valuestring)>=sizeof(out->city) ||
@@ -100,9 +99,6 @@ static bool read_place(cJSON *obj,const char *name,weather_place_t *out)
     strcpy(out->city,city->valuestring);
     out->latitude_e6=round_value(lat->valuedouble*1000000);
     out->longitude_e6=round_value(lon->valuedouble*1000000);
-    const cJSON *country=cJSON_GetObjectItemCaseSensitive(obj,"country_code");
-    if(cJSON_IsString(country) && strlen(country->valuestring)==2)
-        memcpy(out->country,country->valuestring,2);
     return true;
 }
 
@@ -232,87 +228,50 @@ static bool parse_forecast(cJSON *root,panel_weather_snapshot_t *out)
     return true;
 }
 
-static int search_cities(const char *name,weather_place_t found[PANEL_WEATHER_CITIES],bool *timed_out)
-{
-    char url[384];
-    int start=snprintf(url,sizeof(url),"%s?count=3&language=en&name=",CONFIG_PANEL_CITY_SEARCH_URL);
-    if(start<=0 || (size_t)start+3*strlen(name)>=sizeof(url))return -1;
-    char *at=url+start;
-    for(const unsigned char *c=(const unsigned char *)name;*c;c++){
-        if((*c>='A' && *c<='Z') || (*c>='a' && *c<='z') || (*c>='0' && *c<='9'))*at++=(char)*c;
-        else{snprintf(at,4,"%%%02X",(unsigned)*c);at+=3;}
-    }
-    *at=0;
-    cJSON *root=fetch_json(url,timed_out);
-    if(!root)return -1;
-    const cJSON *results=cJSON_GetObjectItemCaseSensitive(root,"results");
-    unsigned count=0;
-    for(int i=0;i<cJSON_GetArraySize(results) && count<PANEL_WEATHER_CITIES;i++)
-        if(read_place(cJSON_GetArrayItem(results,i),"name",&found[count]))count++;
-    cJSON_Delete(root);
-    return count;
-}
-
 static void weather_task(void *arg)
 {
     uint32_t epoch=(uint32_t)(uintptr_t)arg;
-    char name[sizeof(search_name)];
     weather_place_t place={0};
-    bool configured=false, search=false, timed_out=false;
+    bool timed_out=false;
     if(lock()){
-        search=search_pending;
-        if(search){strcpy(name,search_name);search_pending=false;}
-        configured=place_valid(&saved_city);
-        place=configured?saved_city:ip_city;
+        place=ip_city;
         unlock();
     }
-    if(search){
-        weather_place_t found[PANEL_WEATHER_CITIES]={0};
-        int count=search_cities(name,found,&timed_out);
-        if(lock()){
-            view.city_count=epoch==wifi_epoch && count>0?(uint8_t)count:0;
-            memcpy(candidates,found,sizeof(candidates));
-            view.search_state=view.city_count?PANEL_CITY_RESULTS:
-                count<0 || epoch!=wifi_epoch?PANEL_CITY_ERROR:PANEL_CITY_EMPTY;
-            unlock();
+    if(!place_valid(&place)){
+        cJSON *location=fetch_json(WEATHER_ENDPOINT(weather_location_url,CONFIG_PANEL_IP_LOCATION_URL),&timed_out);
+        if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(location,"success")))read_place(location,&place);
+        cJSON_Delete(location);
+    }
+    panel_weather_snapshot_t forecast={0};
+    bool ok=false;
+    if(place_valid(&place)){
+        char url[384];
+        int n=snprintf(url,sizeof(url),"%s?latitude=%.6f&longitude=%.6f&timezone=auto&timeformat=unixtime"
+            "&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max,weather_code&forecast_days=7",
+            WEATHER_ENDPOINT(weather_forecast_url,CONFIG_PANEL_FORECAST_URL),place.latitude_e6/1000000.0,place.longitude_e6/1000000.0);
+        cJSON *json=n>0 && n<(int)sizeof(url)?fetch_json(url,&timed_out):NULL;
+        ok=parse_forecast(json,&forecast);
+        if(json && !ok)ESP_LOGW("weather","forecast rejected: invalid fields, dates or current timestamp now=%lld",
+                              (long long)time(NULL));
+        cJSON_Delete(json);
+    }
+    if(lock()){
+        if(epoch==wifi_epoch){
+            if(place_valid(&place))ip_city=place;
+            if(ok){
+                strcpy(view.city,place.city);
+                view.location_valid=true;view.valid=true;
+                view.temperature_10=forecast.temperature_10;view.code=forecast.code;
+                view.updated_at=forecast.updated_at;view.days=forecast.days;
+                memcpy(view.daily,forecast.daily,sizeof(view.daily));
+                last_fetch_ms=clock_ms();view.state=PANEL_WEATHER_READY;
+                ESP_LOGI("weather","ready city=%s temperature_10=%d days=%u",
+                         view.city,(int)view.temperature_10,(unsigned)view.days);
+            }else view.state=timed_out?PANEL_WEATHER_TIMEOUT:
+                place_valid(&place)?PANEL_WEATHER_ERROR:PANEL_WEATHER_LOCATION_FAILED;
+            schedule_fetch(clock_ms(),ok);
         }
-    }else{
-        if(!place_valid(&place)){
-            cJSON *location=fetch_json(CONFIG_PANEL_IP_LOCATION_URL,&timed_out);
-            if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(location,"success")))read_place(location,"city",&place);
-            cJSON_Delete(location);
-        }
-        panel_weather_snapshot_t forecast={0};
-        bool ok=false;
-        if(place_valid(&place)){
-            char url[384];
-            int n=snprintf(url,sizeof(url),"%s?latitude=%.6f&longitude=%.6f&timezone=auto&timeformat=unixtime"
-                "&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max,weather_code&forecast_days=7",
-                CONFIG_PANEL_FORECAST_URL,place.latitude_e6/1000000.0,place.longitude_e6/1000000.0);
-            cJSON *json=n>0 && n<(int)sizeof(url)?fetch_json(url,&timed_out):NULL;
-            ok=parse_forecast(json,&forecast);
-            if(json && !ok)ESP_LOGW("weather","forecast rejected: invalid fields, dates or current timestamp now=%lld",
-                                  (long long)time(NULL));
-            cJSON_Delete(json);
-        }
-        if(lock()){
-            if(epoch==wifi_epoch){
-                if(place_valid(&place) && !configured)ip_city=place;
-                if(ok){
-                    strcpy(view.city,place.city);
-                    view.configured_city=configured;view.location_valid=true;view.valid=true;
-                    view.temperature_10=forecast.temperature_10;view.code=forecast.code;
-                    view.updated_at=forecast.updated_at;view.days=forecast.days;
-                    memcpy(view.daily,forecast.daily,sizeof(view.daily));
-                    last_fetch_ms=clock_ms();view.state=PANEL_WEATHER_READY;
-                    ESP_LOGI("weather","ready city=%s temperature_10=%d days=%u",
-                             view.city,(int)view.temperature_10,(unsigned)view.days);
-                }else view.state=timed_out?PANEL_WEATHER_TIMEOUT:
-                    place_valid(&place)?PANEL_WEATHER_ERROR:PANEL_WEATHER_LOCATION_FAILED;
-                schedule_fetch(clock_ms(),ok);
-            }
-            unlock();
-        }
+        unlock();
     }
     atomic_store(&release_ms,clock_ms());
     atomic_store(&worker_done,true);
@@ -323,10 +282,6 @@ void panel_weather_init(void)
 {
     if(mutex)return;
     mutex=xSemaphoreCreateMutexStatic(&mutex_store);
-    prefs_ready=nvs_open("panel_weather",NVS_READWRITE,&prefs)==ESP_OK;
-    size_t size=sizeof(saved_city);
-    if(!prefs_ready || nvs_get_blob(prefs,"city",&saved_city,&size)!=ESP_OK ||
-       size!=sizeof(saved_city) || !place_valid(&saved_city))memset(&saved_city,0,sizeof(saved_city));
 }
 
 bool panel_weather_network_busy(void){return atomic_load(&network_owned);}
@@ -374,8 +329,7 @@ static void admit_weather(uint32_t now,bool reserved)
         return;
     }
     ESP_LOGW("weather","defer heap=%u block=%u",free,largest);
-    if(search_pending){search_pending=false;view.search_state=PANEL_CITY_ERROR;}
-    else{view.state=PANEL_WEATHER_ERROR;schedule_fetch(now,false);}
+    view.state=PANEL_WEATHER_ERROR;schedule_fetch(now,false);
     atomic_store(&release_ms,now);
     atomic_store(&worker_done,true);
     unlock();
@@ -387,6 +341,12 @@ void panel_weather_process(bool reserved)
     if(panel_weather_network_busy()){
         if(awaiting_heap){admit_weather(now,reserved);return;}
         if(atomic_load(&worker_done) && now-atomic_load(&release_ms)>=SETTLE_MS){
+            /* TLS has exited. A failed client recreation must not keep USB
+             * maintenance locked out. Reacquire before touching MQTT again. */
+            if(resume_deferred){
+                if(reserved || !ota_service_admin_begin())return;
+                resume_deferred=false;
+            }
             /* Reallocate the BLE controller before the MQTT client fragments the heap. */
             if(weather_ble_state!=BLE_UNCHANGED && ble_restore_failures<BLE_RESTORE_ATTEMPTS){
                 if(ble_restore_reserve){
@@ -409,7 +369,11 @@ void panel_weather_process(bool reserved)
                 ESP_LOGW("weather","BLE restore deferred; returning network to MQTT");
             }
             if(mqtt_paused && !mqtt_resume_after_local()){
-                ESP_LOGW("weather","MQTT client restore pending; retaining network ownership");
+                if(reserved){
+                    resume_deferred=true;
+                    ota_service_admin_end();
+                }
+                ESP_LOGW("weather","MQTT client restore pending");
                 atomic_store(&release_ms,now);
                 return;
             }
@@ -427,9 +391,9 @@ void panel_weather_process(bool reserved)
     if(wifi!=wifi_online){
         wifi_online=wifi;wifi_epoch++;wanted=true;retry_ms=now;retry_delay_ms=RETRY_MS;ip_city.city[0]=0;
         view.state=wifi?PANEL_WEATHER_IDLE:PANEL_WEATHER_OFFLINE;
-        if(!wifi && search_pending){search_pending=false;view.search_state=PANEL_CITY_ERROR;}
     }
-    bool pending=wifi && (search_pending || (due(now,retry_ms) && (wanted || view.state!=PANEL_WEATHER_IDLE)));
+    bool pending=wifi && due(now,retry_ms) && (wanted || view.state!=PANEL_WEATHER_IDLE);
+    const bool interactive=manual_fetch;
     unlock();
     if(weather_ble_state!=BLE_UNCHANGED){
         /* BLE recovery debt must leave cloud commands and alarms able to reconnect. */
@@ -450,7 +414,17 @@ void panel_weather_process(bool reserved)
     unsigned free=heap_caps_get_free_size(caps);
     unsigned largest=heap_caps_get_largest_free_block(caps);
     bool low_heap=free<MIN_HEAP || largest<MIN_BLOCK;
-    bool release_client=full_mqtt_client_resident() && (!mqtt_is_connected() || low_heap);
+    const bool cloud=mqtt_is_connected();
+    if(cloud && low_heap && !interactive){
+        /* An automatic forecast may wait while the live cloud session uses the heap. */
+        if(lock()){
+            if(!manual_fetch)retry_ms=now+RETRY_MS;
+            unlock();
+        }
+        ota_service_admin_end();
+        return;
+    }
+    bool release_client=full_mqtt_client_resident() && (!cloud || low_heap);
     if(release_client){
         ESP_LOGI("weather","releasing MQTT for TLS heap=%u block=%u",free,largest);
         if(!mqtt_pause_for_local()){
@@ -469,11 +443,8 @@ void panel_weather_process(bool reserved)
         atomic_store(&worker_done,true);
         return;
     }
-    bool searching=search_pending;
-    if(!searching){
-        wanted=false;
-        view.state=place_valid(&saved_city)||place_valid(&ip_city)?PANEL_WEATHER_LOADING:PANEL_WEATHER_LOCATING;
-    }
+    wanted=false;manual_fetch=false;
+    view.state=place_valid(&ip_city)?PANEL_WEATHER_LOADING:PANEL_WEATHER_LOCATING;
     awaiting_heap=true;
     unlock();
 }
@@ -487,48 +458,14 @@ void panel_weather_refresh(void)
              (unsigned)panel_weather_network_busy(),(unsigned)heap_caps_get_free_size(caps),
              (unsigned)heap_caps_get_largest_free_block(caps));
     if(lock()){
-        wanted=true;retry_ms=clock_ms();retry_delay_ms=RETRY_MS;
+        wanted=true;manual_fetch=true;retry_ms=clock_ms();retry_delay_ms=RETRY_MS;
         unlock();
     }
 }
 
-bool panel_weather_search(const char *city)
-{
-    if(!city || strlen(city)<2 || strlen(city)>=sizeof(search_name) || !wifi_sta_is_connected() || !lock())return false;
-    if(view.search_state==PANEL_CITY_SEARCHING){unlock();return false;}
-    strcpy(search_name,city);search_pending=true;view.city_count=0;view.search_state=PANEL_CITY_SEARCHING;
-    unlock();
-    return true;
-}
-
-bool panel_weather_set_city(int index)
-{
-    if(!lock())return false;
-    if(!prefs_ready || panel_weather_network_busy() || index < -1 || index>=view.city_count){unlock();return false;}
-    weather_place_t next={0};
-    if(index>=0)next=candidates[index];
-    bool saved=nvs_set_blob(prefs,"city",&next,sizeof(next))==ESP_OK && nvs_commit(prefs)==ESP_OK;
-    if(saved){
-        saved_city=next;
-        view.valid=false;view.location_valid=false;view.days=0;view.city[0]=0;
-        wanted=true;retry_ms=clock_ms();retry_delay_ms=RETRY_MS;view.state=PANEL_WEATHER_IDLE;view.search_state=PANEL_CITY_IDLE;view.city_count=0;
-    }
-    unlock();
-    return saved;
-}
-
-bool panel_weather_city(unsigned index,char *out,size_t capacity)
-{
-    if(!out || !capacity || !lock())return false;
-    bool valid=index<view.city_count;
-    if(valid)snprintf(out,capacity,"%.38s%s%s",candidates[index].city,candidates[index].country[0]?", ":"",candidates[index].country);
-    unlock();
-    return valid;
-}
-
 bool panel_weather_snapshot(panel_weather_snapshot_t *out)
 {
-    if(!out || !lock())return false;
+    if(!out || !mutex || xSemaphoreTake(mutex,0)!=pdTRUE)return false;
     *out=view;
     out->age_ms=view.valid?clock_ms()-last_fetch_ms:UINT32_MAX;
     out->stale=view.valid && (!wifi_online || out->age_ms>=STALE_MS ||

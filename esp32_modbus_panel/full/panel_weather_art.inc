@@ -28,7 +28,7 @@ static void weather_home_draw(lv_draw_ctx_t *ctx)
     if(home_weather_valid && code>=51){
         bool snow=(code>=71 && code<=77)||code==85||code==86;
         for(int x=0;x<3;x++){
-            uint32_t color=live?theme->blue:theme->muted;
+            uint32_t color=live?theme->accent:theme->muted;
             icon_bar(ctx,89+x*4,17,1,3,color);
             if(snow)icon_bar(ctx,88+x*4,18,3,1,color);
         }

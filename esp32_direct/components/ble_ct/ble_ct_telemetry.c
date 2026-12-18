@@ -63,7 +63,7 @@ void ble_ct_telemetry_notify(const char *json, uint16_t len) {
         return;
     }
     uint16_t conn = ble_ct_get_conn_handle();
-    if (conn == BLE_HS_CONN_HANDLE_NONE) {
+    if (conn == BLE_HS_CONN_HANDLE_NONE || !ble_prov_link_authorized(conn)) {
         ble_prov_host_release();
         return;
     }

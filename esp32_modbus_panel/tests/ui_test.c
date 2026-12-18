@@ -1,4 +1,5 @@
 #include "panel_ui.h"
+#include "panel_alarm.h"
 #include "panel_catalog.h"
 #include "panel_key_labels.h"
 #include "direct_key_codec.h"
@@ -10,7 +11,7 @@ static panel_snapshot_t sample(void)
 {
     panel_snapshot_t s = {0};
     s.now_ms = 1000;
-    s.config = (panel_config_t){1,9600,0,PANEL_PROFILE_6KU};
+    s.config = (panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_6KU};
     const uint16_t regs[] = {0x42,0x50,0x53,0x80,0x81,0x84,0x5b,0xa0,0x150,0x140};
     for (size_t i=0;i<sizeof(regs)/sizeof(regs[0]);i++) {
         assert(panel_store(&s,regs[i],0,1000));
@@ -27,12 +28,26 @@ int main(void)
 {
     panel_ui_t u;panel_ui_init(&u);
     panel_snapshot_t s=sample();panel_command_t c={0};panel_view_t a,b;
+    s.detected_profile=PANEL_PROFILE_6KU;
+    panel_store(&s,0x38,1,1000);panel_store(&s,0x39,0x10,1000);
+    panel_store(&s,0x41,2,1000);panel_store(&s,0x48,0,1000);panel_store(&s,0x190,4,1000);
+    panel_store(&s,0x84,29,1000);panel_store(&s,0x8a,29,1000);
+    panel_ui_view(&u,&s,&a);assert(strstr(a.rows[4],"29.0%"));
+    u.page=PANEL_PAGE_DETAILS;u.detail=1;
+    panel_ui_view(&u,&s,&a);assert(strstr(a.values[2],"29.0 %"));
+    panel_store(&s,0x8a,3,1000);
+    panel_ui_view(&u,&s,&a);assert(strstr(a.values[2],"2.9 %"));
+    s=sample();panel_ui_init(&u);
     assert(!press(&u,&s,DIRECT_KEY_ENTER,&c));
     assert(u.page==PANEL_PAGE_MENU);
     /* Menu -> power. First ENTER is only a review, second submits once. */
     for(unsigned i=0;i<3;i++)assert(!press(&u,&s,DIRECT_KEY_DOWN,&c));
     assert(!press(&u,&s,DIRECT_KEY_ENTER,&c));
     assert(u.page==PANEL_PAGE_POWER);
+    panel_store(&s,0x42,2,s.now_ms);
+    panel_ui_view(&u,&s,&a);
+    assert(a.key_labels[KEY_ENTER]==KEY_INFO);
+    panel_store(&s,0x58,0,s.now_ms);
     panel_ui_view(&u,&s,&a);
     assert(!a.power_action && a.key_labels[KEY_ENTER]==KEY_REVIEW);
     assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c) && u.selected==0);
@@ -41,7 +56,7 @@ int main(void)
     panel_ui_view(&u,&s,&a);
     assert(a.power_action && a.key_labels[KEY_ENTER]==KEY_SEND && a.key_labels[KEY_BACK]==KEY_CANCEL);
     assert(press(&u,&s,DIRECT_KEY_ENTER,&c));
-    assert(c.type==PANEL_CMD_WRITE && c.address==0x4123 && c.value==1);
+    assert(c.type==PANEL_CMD_WRITE && c.address==0x4123 && c.value==1 && c.require_opposite_output);
     assert(!press(&u,&s,DIRECT_KEY_ENTER,&c));
     assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c));
     /* Terminal result for an earlier command must not unlock this one. */
@@ -112,6 +127,26 @@ int main(void)
     panel_ui_view(&u,&s,&a);assert(strstr(a.footer,"已停止")!=NULL);
     panel_ui_submit_failed(&u,PANEL_CMD_SCAN);assert(!u.pending);
     panel_ui_view(&u,&s,&a);assert(strstr(a.footer,"未提交")!=NULL);
+    /* Deep scan only produces a candidate. Two new presses and a visible
+     * review are required to save the panel address. */
+    s=sample();panel_ui_init(&u);u.page=PANEL_PAGE_COMM;u.selected=4;
+    assert(!press(&u,&s,DIRECT_KEY_DOWN,&c) && u.selected==5);
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && u.review);
+    assert(press(&u,&s,DIRECT_KEY_ENTER,&c) && c.type==PANEL_CMD_SCAN && c.deep_scan);
+    s.scan_found=2;s.scan_matches=2;panel_result_record(&s,++s.command_sequence,PANEL_WRITE_IDLE,0);
+    panel_ui_sync(&u,&s);assert(!u.pending && !u.review && u.scan_offer==2 && s.config.address==1);
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && u.review);
+    assert(!press(&u,&s,DIRECT_KEY_BACK,&c) && !u.review && !u.scan_offer && s.config.address==1);
+    u.scan_offer=2;
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && u.review);
+    assert(press(&u,&s,DIRECT_KEY_ENTER,&c) && c.type==PANEL_CMD_CONFIG && c.config.address==2);
+    assert(c.config.baud==s.config.baud && c.config.profile_override==s.config.profile_override && s.config.address==1);
+    panel_ui_init(&u);u.page=PANEL_PAGE_COMM;u.selected=5;
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c));assert(press(&u,&s,DIRECT_KEY_ENTER,&c));
+    s.scan_matches=3;s.scan_found=0;panel_result_record(&s,++s.command_sequence,PANEL_WRITE_IDLE,0);
+    panel_ui_sync(&u,&s);assert(!u.scan_offer && !u.review);
+    panel_ui_view(&u,&s,&a);assert(strstr(a.rows[6],"1 2"));
+    u.scan_offer=2;s.context_generation++;panel_ui_sync(&u,&s);assert(!u.scan_offer);
     /* Distinguish unavailable current-value queries from missing samples. */
     panel_ui_init(&u);u.page=PANEL_PAGE_SETTINGS;s=sample();
     size_t absent=0;
@@ -171,6 +206,7 @@ int main(void)
     puts("PASS UI: confirmation, old completion, pending, cancel, stale/zero, address bounds, unknown settings");
     /* Completion belongs to the submitted sequence even if another owner is busy. */
     panel_ui_init(&u);s=sample();u.page=PANEL_PAGE_POWER;
+    panel_store(&s,0x42,2,s.now_ms);panel_store(&s,0x58,0,s.now_ms);
     press(&u,&s,DIRECT_KEY_ENTER,&c);assert(press(&u,&s,DIRECT_KEY_ENTER,&c));
     panel_ui_submitted(&u,41,c.type);
     s.command_sequence=42;s.command_busy=true;s.write_state=PANEL_WRITE_REJECTED;
@@ -218,10 +254,11 @@ int main(void)
     }
     panel_ui_init(&u);s=sample();u.page=PANEL_PAGE_ALARMS;
     for(unsigned reg=0x46;reg<0x4a;reg++)panel_store(&s,reg,0xffff,s.now_ms);
+    const uint8_t alarm_keys[]={KEY_RETURN,KEY_PREV,KEY_PREV,KEY_NEXT,KEY_NEXT,KEY_HISTORY};
     const uint8_t page_keys[]={KEY_RETURN,KEY_PREV,KEY_PREV,KEY_NEXT,KEY_NEXT,KEY_NONE};
     u.selected=11;
     assert(panel_ui_view(&u,&s,&a) && strstr(a.title,"12/13") &&
-           !memcmp(a.key_labels,page_keys,sizeof(page_keys)));
+           !memcmp(a.key_labels,alarm_keys,sizeof(alarm_keys)));
     assert(!press(&u,&s,DIRECT_KEY_UP,&c) && u.selected==10);
     assert(!press(&u,&s,DIRECT_KEY_DOWN,&c) && u.selected==11);
     assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c) && u.selected==12);
@@ -230,11 +267,56 @@ int main(void)
     for(unsigned reg=0x46;reg<0x4a;reg++)panel_store(&s,reg,0x00ff,s.now_ms);
     assert(panel_ui_view(&u,&s,&a) && strstr(a.title,"7/7"));
     assert(!press(&u,&s,DIRECT_KEY_UP,&c) && u.selected==5);
+    panel_ui_init(&u);memset(&s,0,sizeof(s));u.page=PANEL_PAGE_ALARMS;
+    u.local_alarms=PANEL_ALARM_LOCAL_MASK(PANEL_ALARM_COMM)|PANEL_ALARM_LOCAL_MASK(PANEL_ALARM_STORAGE);
+    assert(panel_ui_view(&u,&s,&a) && a.alert && !a.fault_rows);
+    assert(strstr(a.rows[2],"4A00") && strstr(a.rows[3],"4A04"));
+    u.language_en=true;
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.rows[3],"Alarm journal write failed"));
+    u.local_alarms=PANEL_ALARM_GRID_BITS;
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.rows[5],"Grid underfrequency") &&
+           strstr(a.rows[6],"Grid overfrequency"));
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.rows[2],"Grid undervoltage") &&
+           strstr(a.rows[3],"Grid overvoltage") && strstr(a.rows[4],"Grid power lost"));
+    assert(strstr(a.rows[2],"W33 ") && strstr(a.rows[3],"W34 ") && strstr(a.rows[4],"W35 ") &&
+           strstr(a.rows[5],"W36 ") && strstr(a.rows[6],"W37 "));
+    u.local_alarms=(1U<<PANEL_ALARM_LOCAL_COUNT)-1U;
+    assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c) && u.selected==1);
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.title,"2/3") && strstr(a.rows[3],"4A06"));
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && u.page==PANEL_PAGE_ALARM_HISTORY);
+    assert(!panel_ui_can_exit(&u,&s,PANEL_PAGE_ALARMS));
+    assert(panel_ui_view(&u,&s,&a) && !strcmp(a.rows[2],"No alarm history"));
+    const panel_alarm_history_view_t grid_history={.count=1,.entries={{.code=0x4a09,.closed=true}}};
+    u.alarm_history=&grid_history;
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.rows[2],"W35 Grid power lost") && !strstr(a.rows[2],"4A09"));
+    const panel_alarm_history_view_t history={.count=2,.entries={
+        {.code=PANEL_ALARM_STORAGE,.occurred=1800000000,.recovered=1800000300,.closed=true},
+        {.code=0x5600,.fault=true},
+    }};
+    u.alarm_history=&history;
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.title,"1/2") && !a.alert);
+    assert(strstr(a.rows[2],"4A04") && strstr(a.rows[3],"Occurred 2027") && strstr(a.rows[4],"Recovered 2027"));
+    assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c) && u.selected==1);
+    u.language_en=false;
+    assert(panel_ui_view(&u,&s,&a) && strstr(a.title,"2/2") && !strcmp(a.rows[0],"逆变器故障"));
+    assert(strstr(a.rows[2],"F01 母线软启故障") && strstr(a.rows[3],"时间未知") && strstr(a.rows[4],"尚未收到恢复"));
+    assert(!press(&u,&s,DIRECT_KEY_BACK,&c) && u.page==PANEL_PAGE_ALARMS);
+    assert(panel_ui_can_exit(&u,&s,PANEL_PAGE_ALARMS));
     panel_ui_init(&u);s=sample();u.page=PANEL_PAGE_DIAG;
+    s.config.wiring=PANEL_WIRING_DIRECT;s.config.parity=2;s.config.baud=19200;
+    panel_invalidate(&s,0x42);assert(!panel_online(&s));
+    s.uart_diagnostics=(panel_uart_diagnostics_t){.frame=1,.parity=2,.breaks=3,.fifo_overflow=4,
+        .buffer_full=5,.crc=6,.nak=7,.exception=8};
     assert(panel_ui_view(&u,&s,&a) && !memcmp(a.key_labels,page_keys,sizeof(page_keys)));
+    assert(strstr(a.rows[0],"硬件反相") && strstr(a.rows[4],"CRC 6  NAK 7  EX 8"));
+    assert(strstr(a.subtitle,"INV OFF"));
+    assert(strstr(a.rows[5],"FRM 1  BRK 3  PAR 2") && strstr(a.rows[6],"FIFO 4  BUF 5"));
     assert(!press(&u,&s,DIRECT_KEY_DOWN,&c) && u.detail==1);
+    assert(panel_ui_view(&u,&s,&a) && !memcmp(a.key_labels,page_keys,sizeof(page_keys)));
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && !u.editing);
     assert(!press(&u,&s,DIRECT_KEY_RIGHT,&c) && u.detail==1);
     assert(!press(&u,&s,DIRECT_KEY_UP,&c) && u.detail==0);
+    assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && !u.editing && !u.review && !u.pending);
     panel_ui_init(&u);s=sample();u.page=PANEL_PAGE_MENU;u.selected=2;
     assert(!press(&u,&s,DIRECT_KEY_ENTER,&c) && u.page==PANEL_PAGE_SETTING_GROUPS);
     assert(panel_ui_view(&u,&s,&a) && !strcmp(a.title,"逆变器设置"));

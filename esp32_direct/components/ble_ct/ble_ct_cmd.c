@@ -11,6 +11,7 @@
 #include "mbedtls/sha256.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 
 #define TOKEN_MAX_LEN 64
@@ -25,7 +26,7 @@
 #define QUEUE_SIZE 4u
 
 typedef struct {
-    char json[COMMAND_CAPACITY + 1u];
+    char *json;
     uint32_t epoch;
 } QueuedCommand;
 typedef struct {
@@ -99,13 +100,21 @@ static const char *battery_error(int rc) {
 }
 
 void ble_ct_cmd_reset_connection(void) {
+    char *discarded[QUEUE_SIZE];
+    unsigned count = 0;
     portENTER_CRITICAL(&s_rx_lock);
+    while (count < s_count) {
+        QueuedCommand *entry = &s_queue[(s_head + count) % QUEUE_SIZE];
+        discarded[count++] = entry->json;
+        *entry = (QueuedCommand){0};
+    }
     ++s_epoch;
     s_head = s_count = 0;
     s_direct_control = false;
     ble_ct_set_framing_enabled(false);
     ble_ct_frames_reset(&s_rx);
     portEXIT_CRITICAL(&s_rx_lock);
+    for (unsigned i = 0; i < count; ++i) free(discarded[i]);
 }
 
 static bool current_request(const Request *r) {
@@ -580,17 +589,19 @@ void ble_ct_cmd_tick(void) {
             "SYNC_TIMEOUT",false,false,0);
         else complete_write("SYNC_TIMEOUT", 0, 0, -1, -1);
     }
-    static QueuedCommand queued;
-    bool available = false;
+    QueuedCommand queued = {0};
     portENTER_CRITICAL(&s_rx_lock);
     if (s_count) {
         queued = s_queue[s_head];
+        s_queue[s_head] = (QueuedCommand){0};
         s_head = (s_head + 1u) % QUEUE_SIZE;
         --s_count;
-        available = true;
     }
     portEXIT_CRITICAL(&s_rx_lock);
-    if (available) dispatch(&queued);
+    if (queued.json) {
+        dispatch(&queued);
+        free(queued.json);
+    }
 }
 
 int ble_ct_cmd_access_cb(uint16_t conn_handle, uint16_t attr_handle,
@@ -601,35 +612,49 @@ int ble_ct_cmd_access_cb(uint16_t conn_handle, uint16_t attr_handle,
     uint8_t bytes[COMMAND_CAPACITY + 1u];
     if (!len || len > COMMAND_CAPACITY || ble_hs_mbuf_to_flat(ctxt->om, bytes, len, NULL))
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    int error = 0;
-    portENTER_CRITICAL(&s_rx_lock);
-    const uint8_t *message = bytes;
     size_t message_len = len;
+    portENTER_CRITICAL(&s_rx_lock);
     if (bytes[0] != '{') {
         int rc = ble_ct_frames_accept(&s_rx, bytes, len, now_ms(), RECEIVE_TIMEOUT_MS, COMMAND_CAPACITY);
-        if (rc == BLE_CT_FRAME_ERROR) error = BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        if (rc != BLE_CT_FRAME_COMPLETE) { portEXIT_CRITICAL(&s_rx_lock); return error; }
-        message = s_rx.data;
+        if (rc != BLE_CT_FRAME_COMPLETE) {
+            portEXIT_CRITICAL(&s_rx_lock);
+            return rc == BLE_CT_FRAME_ERROR ? BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN : 0;
+        }
         message_len = s_rx.len;
-    } else ble_ct_frames_reset(&s_rx);
-    if (!message_len || memchr(message, 0, message_len) || !bounded_json_depth(message, message_len)) error = BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-    else if (s_count == QUEUE_SIZE) error = BLE_ATT_ERR_INSUFFICIENT_RES;
-    else {
-        QueuedCommand *queued = &s_queue[(s_head + s_count) % QUEUE_SIZE];
-        memcpy(queued->json, message, message_len);
-        queued->json[message_len] = 0;
-        if (strstr(queued->json, "\\u0000")) error = BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
-        else { queued->epoch = s_epoch; ++s_count; }
+        memcpy(bytes, s_rx.data, message_len);
     }
+    const uint32_t epoch = s_epoch;
+    const bool full = s_count == QUEUE_SIZE;
     ble_ct_frames_reset(&s_rx);
     portEXIT_CRITICAL(&s_rx_lock);
+
+    bytes[message_len] = 0;
+    if (!message_len || memchr(bytes, 0, message_len) ||
+        !bounded_json_depth(bytes, message_len) || strstr((const char *)bytes, "\\u0000"))
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (full) return BLE_ATT_ERR_INSUFFICIENT_RES;
+    char *json = malloc(message_len + 1u);
+    if (!json) return BLE_ATT_ERR_INSUFFICIENT_RES;
+    memcpy(json, bytes, message_len + 1u);
+
+    int error = 0;
+    portENTER_CRITICAL(&s_rx_lock);
+    if (s_epoch != epoch) error = BLE_ATT_ERR_UNLIKELY;
+    else if (s_count == QUEUE_SIZE) error = BLE_ATT_ERR_INSUFFICIENT_RES;
+    else {
+        s_queue[(s_head + s_count) % QUEUE_SIZE] = (QueuedCommand){.json = json, .epoch = epoch};
+        ++s_count;
+    }
+    portEXIT_CRITICAL(&s_rx_lock);
+    if (error) free(json);
     return error;
 }
 
 void ble_ct_cmd_notify_result(const char *json, uint16_t len) {
     if (!json || !len || len > RESULT_CAPACITY || !ble_prov_host_acquire()) return;
     uint16_t conn = ble_ct_get_conn_handle();
-    if (conn == BLE_HS_CONN_HANDLE_NONE || !ble_ct_is_result_subscribed()) {
+    if (conn == BLE_HS_CONN_HANDLE_NONE || !ble_ct_is_result_subscribed() ||
+        !ble_prov_link_authorized(conn)) {
         ble_prov_host_release(); return;
     }
     uint16_t mtu = ble_att_mtu(conn);

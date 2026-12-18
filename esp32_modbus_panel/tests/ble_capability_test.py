@@ -11,6 +11,7 @@ panel=re.sub(r'^#include "[^\n]+"\s*$', '', panel, flags=re.M)
 bus_stubs=r'''
 #include "panel_types.h"
 #include "panel_catalog.h"
+#include "panel_control.h"
 #include "panel_locale.h"
 static panel_snapshot_t native_live;
 static panel_command_t native_command;
@@ -37,9 +38,9 @@ uint16_t panel_ble_battery_suggestion(const panel_snapshot_t *s,uint16_t address
  (void)s;return address==0x4106?battery_suggestion:0;
 }
 '''
-script=script.replace("SOURCE\nstatic int write_param", "SOURCE\nPANEL_IMPL\nstatic int write_param")
+script=script.replace("\nSOURCE\n", "\nSOURCE\nPANEL_IMPL\n", 1)
 script=script.replace(".replace('SOURCE', source)",f".replace('SOURCE', source).replace('PANEL_IMPL',{(bus_stubs+panel)!r})")
-native_paths=[str(root/'main/panel_catalog.c'),str(root/'main/panel_model.c'),str(root/'main/panel_locale.c')]
+native_paths=[str(root/'main/panel_catalog.c'),str(root/'main/panel_model.c'),str(root/'main/panel_locale.c'),str(root/'main/panel_control.c')]
 script=script.replace("'-DMBEDTLS_CONFIG_FILE=",f"'-I{root.as_posix()}/main',*{native_paths!r},'-DMBEDTLS_CONFIG_FILE=")
 extra=r'''
  request("receipt-only","set_param","{\"param_id\":\"set_output_voltage\",\"value\":230}",true);
@@ -70,11 +71,29 @@ extra=r'''
  native_live.context_generation=7;
  native_live.config.profile_override=PANEL_PROFILE_3KU;
  panel_store(&native_live,0x42,2,clock_ms);
+ panel_store(&native_live,0x58,0,clock_ms);
  panel_store(&native_live,0x2a1,5000,clock_ms);
  request("n0000001","open_session","{\"framing_v1\":true,\"direct_control_v1\":true}",true);
  assert(strstr(result,"\"panel_api_v1\":true"));
  request("n0000002","panel_info","{}",true);
  assert(strstr(result,"\"model\":\"3KU\"") && strstr(result,"\"context\":7") && strstr(result,"\"power_on\":true"));
+ assert(strstr(result,"\"ac_output_on\":false") && strstr(result,"\"power_off\":false"));
+ native_live.config.profile_override=PANEL_PROFILE_6KU;
+ panel_store(&native_live,0x42,3,clock_ms);
+ panel_store(&native_live,0x58,2300,clock_ms);
+ request("p6-run","panel_info","{}",true);
+ assert(strstr(result,"\"ac_output_on\":true") && strstr(result,"\"power_on\":false") && strstr(result,"\"power_off\":true"));
+ panel_store(&native_live,0x58,1000,clock_ms);
+ request("p6-unknown","panel_info","{}",true);
+ assert(!strstr(result,"\"ac_output_on\":") && strstr(result,"\"power_on\":false") && strstr(result,"\"power_off\":false"));
+ request("p6-reject","set_param","{\"param_id\":\"panel_4123\",\"value\":2,\"context\":7}",true);
+ assert(native_submits==0 && !s_pending.active);
+ panel_store(&native_live,0x42,8,clock_ms);
+ panel_store(&native_live,0x58,0,clock_ms);
+ request("p6-off","panel_info","{}",true);
+ assert(strstr(result,"\"power_on\":true") && strstr(result,"\"power_off\":false"));
+ native_live.config.profile_override=PANEL_PROFILE_3KU;
+ panel_store(&native_live,0x42,2,clock_ms);
  request("n0000003","panel_setting","{\"index\":1}",true);
  assert(strstr(result,"\"id\":\"panel_4101\"") && strstr(result,"\"value\":0") && strstr(result,"\"observed\":true"));
  request("setting-en","panel_setting","{\"index\":1,\"en\":true}",true);
@@ -105,7 +124,7 @@ extra=r'''
  panel_ble_tick();
  assert(strstr(result,"\"status\":\"submitted\"") && strstr(result,"\"observed\":false") && !strstr(result,"\"value\":"));
  request("n000000a","set_param","{\"param_id\":\"panel_4123\",\"value\":1,\"context\":7}",true);
- assert(native_submits==3 && native_command.address==0x4123 && native_command.value==1);
+ assert(native_submits==3 && native_command.address==0x4123 && native_command.value==1 && native_command.require_opposite_output);
  panel_result_record(&native_live,native_live.command_sequence,PANEL_WRITE_PROCESSED,0);
  native_live.command_busy=false;
  panel_ble_tick();

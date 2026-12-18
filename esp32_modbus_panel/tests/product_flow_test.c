@@ -10,7 +10,7 @@ static panel_command_t c;
 static void set(uint16_t r,uint16_t v){assert(panel_store(&s,r,v,s.now_ms));}
 static bool press(panel_ui_t *u,uint8_t key){panel_ui_sync(u,&s);return panel_ui_key(u,key,&s,&c);}
 int main(void){
- s.now_ms=1000;s.config=(panel_config_t){1,9600,0,PANEL_PROFILE_UNKNOWN};
+ s.now_ms=1000;s.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_UNKNOWN};
  set(0x42,5);set(0x150,4);set(0x2a1,5000);
  panel_ui_t u;panel_ui_init(&u);u.page=PANEL_PAGE_SETTINGS;u.selected=0;
  panel_view_t v;

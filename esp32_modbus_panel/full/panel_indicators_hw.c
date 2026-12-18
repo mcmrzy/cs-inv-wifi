@@ -49,7 +49,7 @@ void full_indicators_tick(const panel_led_network_t *network)
     uint32_t now=(uint32_t)(esp_timer_get_time()/1000);
     bool valid=panel_bus_snapshot(&s_snapshot) && s_snapshot.context_generation==panel_bus_context_generation();
     panel_led_t leds[4];uint8_t pixels[12];
-    panel_indicators_policy(valid?&s_snapshot:NULL,network,now,leds);
+    panel_indicators_policy(valid?&s_snapshot:NULL,network,leds);
     report_chg(&leds[LED_CHG],now,valid);
     const panel_led_t chain[]={leds[LED_RUN],leds[LED_CHG],leds[LED_NET],leds[LED_ALM]};
     panel_indicators_grb(chain,now,atomic_load(&s_brightness),pixels);

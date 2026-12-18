@@ -5,15 +5,18 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 root=Path(__file__).resolve().parents[1]
 source=(root/'full/full_panel_runtime.inc').read_text(encoding='utf-8')
-tick=source[source.index('static void full_modbus_panel_tick('):source.index('static void panel_task(')]
-inversion=source[source.index('static bool panel_set_view_inversion('):source.index('static void panel_render(')]
+tick=source[source.index('static void full_modbus_panel_tick('):source.index('static bool panel_ble_pairing_popup(')]
+render=source[source.index('static bool panel_set_view_inversion('):source.index('static bool panel_reset_display(')]
 ota_fn=source[source.index('static bool panel_ota_active('):source.index('static void panel_snapshot_identity(')]
+wake=source[source.index('static void panel_update_backlight('):source.index('static void panel_idle_tick(')]
+reveal_state=source[source.index('static enum { PANEL_VISIBLE'):source.index('static uint32_t s_last_input;')]
 actions=source[source.index('static void panel_save_appearance('):source.index('static void full_modbus_panel_tick(')]
-config=(root/'sdkconfig.full').read_text(encoding='utf-8')
-assert 'CONFIG_DIRECT_LCD_SPI_CLOCK_HZ=40000000' in config
+config=(root/'full/sdkconfig.defaults').read_text(encoding='utf-8').splitlines()
+for clock in ('CONFIG_DIRECT_LCD_SPI_CLOCK_HZ', 'CONFIG_PANEL_LCD_SPI_HZ'):
+    assert [s for s in config if s.startswith(clock+'=')] == [clock+'=20000000'], clock
 assert 's_modbus_active && panel_ota_active()' in source
 assert 'panel_reset_for_key_page' not in source
-assert 's_ui_data.bms_received=direct_bms_get_snapshot(' in source
+assert 'full_panel_try_link_sample(&link)' in source
 assert 's_ui_data.bms_age_ms<5000U' in source
 test=r'''
 #include "panel_ui.h"
@@ -26,11 +29,39 @@ test=r'''
 #include "ota_service.h"
 #include "direct_ui.h"
 #include "full_ui_bridge.h"
-#include "direct_boot_logo.h"
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+bool panel_bus_usb_set_upgrade(bool enable){(void)enable;return false;}
+static void panel_bus_request_bms_diagnostics(void){}
+void panel_bms_request_jbd_version(void){}
+#endif
+#include "panel_health.h"
+#include "panel_energy.h"
+#define FIRMWARE_VERSION "0.6.17-modbus-unified"
+#define MALLOC_CAP_8BIT 1
+static int esp_reset_reason(void){return 1;}
+static int64_t esp_timer_get_time(void){return 3600000000LL;}
+static unsigned esp_get_minimum_free_heap_size(void){return 24576;}
+static unsigned esp_get_free_heap_size(void){return 32768;}
+static unsigned heap_caps_get_largest_free_block(unsigned cap){(void)cap;return 16384;}
+bool panel_health_read(panel_health_t *out){(void)out;return false;}
+void panel_runtime_info(panel_runtime_info_t *r){
+ *r=(panel_runtime_info_t){.boot=22,.count=2,.reasons={3,1},.main_stack=1400,.bridge_stack=900,
+ .bms_stack=720,.heap=30890,.block=20980,.durable=true};
+}
+bool panel_fault_history(unsigned i,panel_fault_record_t *out){
+ *out=(panel_fault_record_t){.boot=20,.address=1,.context=7,.point={[1]={.present=true,.ms=67000,.faults=4}}};
+ return i==0;
+}
+bool panel_energy_get(unsigned ago,panel_energy_day_t *out){
+ if(ago>1)return false;
+ *out=(panel_energy_day_t){.pv_wh=5100,.load_wh=2600,.seconds=7200};return true;
+}
 #include "panel_wifi.h"
 #include "panel_key_labels.h"
 #include "panel_preferences.h"
 #include "panel_sound.h"
+#include "panel_alarm.h"
+#include "full_alarm_service.h"
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -43,6 +74,8 @@ void panel_lvgl_host_assert(const char *file,int line){
 }
 #define LCD_W 320
 #define LCD_H 240
+#define CONFIG_DIRECT_LCD_CS_PIN -1
+#define CONFIG_DIRECT_LCD_BL_PIN 5
 static const char *TAG="test";
 static void log_line(const char *tag,const char *fmt,...){(void)tag;(void)fmt;}
 #define ESP_LOGW log_line
@@ -55,39 +88,49 @@ enum {PANEL_RENDER};
 static void panel_stage(int stage){assert(stage==PANEL_RENDER);}
 static panel_ui_t s_modbus_ui;
 static panel_snapshot_t s_modbus_snapshot,live;
+#include "panel_rx_trace.h"
+static panel_rx_sample_t rx_sample;
+void panel_bus_status_sample(panel_rx_sample_t *out){*out=rx_sample;}
 static panel_view_t s_modbus_view,s_modbus_previous;
 static panel_page_t s_modbus_root=PANEL_PAGE_POWER;
 static uint32_t s_power_review_visible_ms;
 static bool s_modbus_active=true,s_modbus_drawn,s_blank,s_have_previous;
+''' + reveal_state + r'''
+static bool s_panel_initialized=true;
+static uint32_t s_last_input;
+static unsigned s_restart_shortcut_step;
 static bool s_lcd_test_inverted=true;
 static direct_ui_state_t s_ui;
+static direct_ui_state_t s_bms_settings_return;
+static bool s_bms_settings_from_modbus;
+static uint16_t local_alarms;
+uint16_t full_alarm_local_active(void){return local_alarms;}
+static panel_alarm_history_view_t alarm_history;
+void full_alarm_history_snapshot(panel_alarm_history_view_t *out){*out=alarm_history;}
 static direct_ui_data_t s_ui_data;
+static panel_home_readings_t s_home_readings;
+static direct_ui_view_t s_view;
+static onboarding_qr_t s_onboarding_qr;
+static char s_pair_pin[7];
+static bool s_has_wifi,s_bound;
 static unsigned weather_refreshes;
 void panel_weather_refresh(void){weather_refreshes++;}
-bool panel_weather_search(const char *s){(void)s;return false;}
-bool panel_weather_set_city(int i){(void)i;return false;}
-bool panel_weather_city(unsigned i,char *out,size_t n){(void)i;(void)out;(void)n;return false;}
-static char s_wifi_password[65];
-static void wifi_edit_reset(void){s_ui.editing=false;s_wifi_password[0]=0;}
-static bool keyboard_key(uint8_t k,unsigned limit){(void)k;(void)limit;return false;}
-static void keyboard_labels(uint8_t *keys,uint8_t submit){keys[KEY_ENTER]=submit;}
 #include "panel_weather_ui.inc"
 static uint8_t s_saved_style,s_preview_style;
 static uint16_t s_local_blank=1;
 static panel_display_settings_t s_saved_display={100,2},s_preview_display={100,2};
 static panel_feedback_settings_t saved_feedback={24,PANEL_BEEP_NORMAL};
 static bool fail_save,s_manual_recovery_pending;
-static unsigned sounds[PANEL_SOUND_COUNT];
+static unsigned sounds[PANEL_SOUND_COUNT],preview_calls,preview_percent;
+void panel_sound_preview(uint8_t p){preview_calls++;preview_percent=p;}
 void panel_sound_play(panel_sound_effect_t effect){
  assert(effect>PANEL_SOUND_NONE && effect<PANEL_SOUND_COUNT);
  sounds[effect]++;
 }
 static uint8_t backlight=100;
-static void full_backlight_set(uint8_t b,bool off){assert(!off);backlight=b;}
-static void panel_discard_preview(void){
- s_preview_style=s_saved_style;s_preview_display=s_saved_display;
- full_backlight_set(s_preview_display.brightness,s_blank);
-}
+static bool backlight_off;
+static unsigned wake_frame_start,display_enables;
+static void full_backlight_set(uint8_t b,bool off){backlight=b;backlight_off=off;}
 bool panel_preferences_update(const panel_preferences_t *p,unsigned fields){
  assert(p && (fields&PANEL_PREF_DISPLAY));
  if(fail_save)return false;
@@ -97,6 +140,7 @@ bool panel_preferences_update(const panel_preferences_t *p,unsigned fields){
 }
 bool panel_preferences_reset(void){return false;}
 bool panel_bms_detect_start(void){s_ui_data.bms_detection=PANEL_BMS_DETECT_RUNNING;return true;}
+panel_bms_protocol_t panel_bms_protocol_get(void){return s_ui_data.bms_protocol;}
 bool panel_bms_protocol_set(panel_bms_protocol_t protocol){
  if(fail_save)return false;
  s_ui_data.bms_protocol=protocol;
@@ -107,24 +151,37 @@ static void panel_load_local(void){panel_feedback_set_preferences(saved_feedback
 static bool panel_set_time(bool change_clock){(void)change_clock;return true;}
 static void arm_poll_request_config(void){}
 static void arm_poll_request_info(void){}
-static void esp_restart(void){assert(false);}
+static unsigned restarts;
+static void esp_restart(void){restarts++;}
 static OtaState ota_state;
-bool ota_service_get_snapshot(OtaSnapshot *out){memset(out,0,sizeof(*out));out->state=ota_state;return true;}
-bool ota_service_is_busy(void){return false;}
+static bool ota_busy_stub,ota_upgrading_stub,ota_status_unavailable;
+bool ota_service_try_get_panel_status(OtaSnapshot *out,bool *upgrading,bool *admin_busy){
+ if(ota_status_unavailable)return false;
+ if(out){memset(out,0,sizeof(*out));out->state=ota_state;}
+ if(upgrading)*upgrading=ota_upgrading_stub;
+ if(admin_busy)*admin_busy=ota_busy_stub;
+ return true;
+}
 OtaResult ota_service_cancel(const char *id){(void)id;return OTA_RESULT_OK;}
-static uint16_t s_strip_pixels[320*16];
+static uint16_t s_strip_pixels[320*PANEL_LCD_DRAW_ROWS];
 static uint16_t framebuffer[320*240];
 static uint16_t incremental_frame[320*240];
 static unsigned bands,flushed_pixels,submits,queries;
+static bool panel_hardware_initialize(void){
+ assert(backlight_off);wake_frame_start=flushed_pixels;return true;
+}
+static void direct_panel_enable_display(void){
+ assert(backlight_off && flushed_pixels-wake_frame_start>=320*240);display_enables++;
+}
 static bool fail_band,bus_unavailable;
 static uint8_t next_key,following_key;
+static bool direct_keys_pending(void){return next_key!=0;}
 static bool next_repeated,following_repeated;
 static uint32_t next_key_stamp,following_key_stamp;
 static uint32_t now_ms(void){return live.now_ms;}
 static unsigned inversion_commands;
 static uint8_t last_inversion_command;
 static void command(uint8_t cmd){assert(cmd==0x20 || cmd==0x21);last_inversion_command=cmd;inversion_commands++;}
-static bool panel_key_current(uint32_t timestamp){return live.now_ms-timestamp<=1000U;}
 static bool panel_bus_snapshot(panel_snapshot_t *out){if(bus_unavailable)return false;*out=live;return true;}
 static void panel_bus_request_ota_diagnostics(void){queries++;}
 static unsigned setting_queries;
@@ -139,25 +196,73 @@ static bool direct_keys_get_event_with_press(uint8_t *key,uint32_t *stamp,bool *
  next_repeated=following_repeated;following_repeated=false;
  return true;
 }
-static bool panel_wake_key(void){return false;}
 static uint16_t expected_address=0x4123;
+static uint32_t link_config_sequence;
+static panel_config_t requested_link_config;
+static unsigned deep_requests;
 static bool panel_bus_submit_in_context(const panel_command_t *c,uint32_t context,uint32_t *seq){
  assert(context==live.context_generation);
+ if(c->type==PANEL_CMD_SCAN){
+  assert(c->deep_scan);deep_requests++;*seq=++live.command_sequence;return true;
+ }
+ if(c->type==PANEL_CMD_CONFIG){
+  requested_link_config=c->config;
+  *seq=link_config_sequence=++live.command_sequence;
+  return true;
+ }
  assert(c->type==PANEL_CMD_WRITE && c->address==expected_address);
  *seq=40+(++submits);live.command_sequence=*seq;return true;
 }
+#ifdef PANEL_BMS_VOLTAGE_TEST
+static unsigned bench_local_off_calls;
+static bool panel_bus_bench_local_off(uint32_t context,uint32_t *seq){
+ assert(context==live.context_generation);
+ *seq=live.command_sequence=40+(++bench_local_off_calls);
+ return true;
+}
+#endif
 static void write_pixels(int x,int y,int w,int h,uint16_t *pixels){
  assert(!(x&1) && !(w&1)); /* RGB565 DMA spans are 32-bit aligned. */
- assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=320&&y+h<=240&&w*h<=320*16);
+ assert(x>=0&&y>=0&&w>0&&h>0&&x+w<=320&&y+h<=240&&w*h<=320*PANEL_LCD_DRAW_ROWS);
  bands++;flushed_pixels+=w*h;
  for(int row=0;row<h;row++)memcpy(framebuffer+(y+row)*320+x,pixels+row*w,w*sizeof(*pixels));
  if(fail_band){atomic_fetch_add(&s_lcd_tx_errors,1);fail_band=false;}
 }
-''' +ota_fn+inversion+actions+tick+r'''
+''' +ota_fn+wake+render+actions+tick+r'''
 static void press(uint8_t key){next_key=key;full_modbus_panel_tick();}
+static void verify_key_time(void){
+ const uint32_t old=live.now_ms;
+ memset(&key_time,0,sizeof(key_time));
+ s_ui_data.wifi_connected=s_ui_data.network_online=false;
+ assert(!s_blank && s_reveal==PANEL_VISIBLE);
+ live.now_ms=12000;
+ assert(panel_track_key(DIRECT_KEY_UP,11900,true));
+ assert(!full_ui_cache_flush_due(12000,0));
+ assert(!full_ui_cache_flush_due(13399,0) && full_ui_cache_flush_due(13400,0));
+ next_key=DIRECT_KEY_UP;
+ assert(!full_ui_cache_flush_due(14999,0) && full_ui_cache_flush_due(15000,0));
+ next_key=0;
+ live.now_ms+=30;panel_track_frame(12010);
+ assert(key_time.peak[0]==130 && key_time.wait==100 && key_time.draw==20 && key_time.heap==32768);
+ s_ui_data.wifi_connected=true;
+ assert(panel_track_key(DIRECT_KEY_UP,12010,true));panel_track_frame(12025);
+ assert(key_time.peak[1]==20 && key_time.wait==100);
+ s_ui_data.network_online=true;
+ assert(!panel_track_key(DIRECT_KEY_DOWN,11000,true) && key_time.expired==1);
+ assert(panel_track_key(DIRECT_KEY_DOWN,12030,false) && !key_time.pending);
+ live.now_ms=10;
+ assert(panel_track_key(DIRECT_KEY_DOWN,UINT32_MAX-199U,true));panel_track_frame(0);
+ assert(key_time.peak[2]==210 && key_time.wait==210 && key_time.draw==10);
+ assert(!full_ui_cache_flush_due(600,UINT32_MAX-11000U));
+ assert(full_ui_cache_flush_due(1600,UINT32_MAX-11000U));
+ s_ui_data.wifi_connected=s_ui_data.network_online=false;
+ live.now_ms=old;
+ puts("PASS LCD key timing: offline, Wi-Fi, MQTT, expired presses, wrap, bounded cache replay deferral");
+}
 static void user_key(uint8_t key){
  if(s_modbus_active)press(key);
  else {
+  if(panel_wake_key() || panel_reset_shortcut(key,live.now_ms,true))return;
   panel_action(direct_ui_key(&s_ui,key,live.now_ms,&s_ui_data));
   if(s_modbus_active)full_modbus_panel_tick();
  }
@@ -176,6 +281,12 @@ static void assert_clean_frame(uint32_t now){
  memcpy(incremental_frame,framebuffer,sizeof(framebuffer));
  panel_lvgl_refresh(now,true);
  assert(!memcmp(incremental_frame,framebuffer,sizeof(framebuffer)));
+}
+static void light_preview(const panel_view_t *source,uint32_t now,const char *name){
+ panel_view_t sample=*source;sample.theme_light=true;
+ panel_lvgl_show_modbus(&sample);panel_lvgl_refresh(now,false);assert_clean_frame(now);
+ assert(framebuffer[319]==lv_color_hex(0xffffff).full);save_frame(name);
+ panel_lvgl_show_modbus(source);panel_lvgl_refresh(now,false);assert_clean_frame(now);
 }
 static lv_obj_t *find_label(lv_obj_t *obj,const char *text,int minimum_y){
  if(lv_obj_has_flag(obj,LV_OBJ_FLAG_HIDDEN))return NULL;
@@ -218,6 +329,12 @@ static void partial_home(uint32_t now){
  panel_lvgl_show_local(&ui,&data,&legacy,NULL,NULL,false,false);panel_lvgl_refresh(now,true);
  label_bounds("等待数据 14:30",0);save_frame("lvgl_home_partial_legacy");
  panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now,true);
+ label_bounds("4200W",35);label_bounds("368.0V",90);
+ assert(!find_label(lv_scr_act(),"* 上次数据",190));
+ panel_store(&partial,0xa0,4200,now-30000);
+ panel_store(&partial,0x96,3680,now-30000);
+ full_mb_home(&partial,NULL,&readings);
+ panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now,true);
  label_bounds("部分实时 14:30",0);label_bounds("* 上次数据",190);
  label_bounds("1385W",35);label_bounds("231.5V",90);
  label_bounds("4200W*",35);label_bounds("368.0V*",90);
@@ -256,6 +373,29 @@ static void partial_home(uint32_t now){
  label_bounds("135W",35);label_bounds("Grid in",35);label_bounds("276W",126);
  assert_clean_frame(now+96);
  puts("PASS independent home data: live grid and zero load, stale PV, missing readings, direct BMS and 3KU power");
+
+ panel_store(&partial,0x80,518,now+96);
+ panel_store(&partial,0x84,640,now+96);
+ full_mb_home(&partial,NULL,&readings);
+ data.bms_online=false;
+ panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now+96,false);
+ label_bounds("51.8V  64%",178);
+ assert(!find_label(lv_scr_act(),"73%",126));
+
+ panel_store(&partial,0x85,125,now+96);
+ full_mb_home(&partial,NULL,&readings);
+ data.bms_online=true;
+ data.bms.percent_divisor=10;data.bms.soc_percent=785;
+ panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now+96,false);
+ label_bounds("125W",126);label_bounds("51.8V  78%",178);
+ data.bms.soc_percent=0;
+ panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now+96,false);
+ label_bounds("51.8V  0%",178);
+ data.bms.soc_percent=1001;
+ panel_lvgl_show_home(&ui,&data,&readings);panel_lvgl_refresh(now+96,false);
+ label_bounds("51.8V  64%",178);
+ assert_clean_frame(now+96);
+ puts("PASS home SOC: live BMS takes priority, stale or invalid BMS falls back to register 0x0084");
 }
 static void user_journey(void){
  panel_load_local();
@@ -272,6 +412,38 @@ static void user_journey(void){
  const uint8_t detail_group_keys[]={KEY_RETURN,KEY_ARROW_LEFT,KEY_UPWARD,KEY_DOWNWARD,KEY_ARROW_RIGHT,KEY_OPEN};
  assert(!memcmp(s_modbus_view.key_labels,detail_keys,sizeof(detail_keys)));
  user_key(DIRECT_KEY_DOWN);assert(s_modbus_ui.detail==1);
+ {
+  const panel_snapshot_t saved=live;
+  const direct_ui_data_t old=s_ui_data;
+  /* Field photo: no verified 0190 or 008A needed to use the actual pack. */
+  panel_invalidate(&live,0x190);panel_invalidate(&live,0x8a);
+  panel_store(&live,0x42,2,live.now_ms);panel_store(&live,0x80,520,live.now_ms);
+  panel_store(&live,0x81,0,live.now_ms);panel_store(&live,0x84,29,live.now_ms);
+  panel_store(&live,0x85,0,live.now_ms);panel_store(&live,0x154,187,live.now_ms);
+  panel_store(&live,0x177,576,live.now_ms);panel_store(&live,0x178,576,live.now_ms);
+  s_ui_data.bms_online=false;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"2.9 %"));save_frame("soc64_before");
+  s_ui_data.bms_received=s_ui_data.bms_online=true;s_ui_data.bms_age_ms=320;
+  s_ui_data.bms=(direct_bms_measurement_t){.valid_groups=BMS_PACK,.percent_divisor=1,
+      .soc_percent=29,.soh_percent=100,.voltage_10mv=5200};
+  full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"29.0 %") && !(s_modbus_view.stale_rows&4));
+  assert(find_label(lv_scr_act(),"29.0 %",40));save_frame("soc64_after");
+  assert(!strcmp(s_modbus_view.values[0],"52.0 V") && !strcmp(s_modbus_view.values[4],"18.7 V"));
+  uint16_t raw;assert(panel_value(&live,0x84,&raw) && raw==29);
+  panel_invalidate(&live,0x84);s_ui_data.bms.soc_percent=0;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"0.0 %"));
+  s_ui_data.bms.percent_divisor=10;s_ui_data.bms.soc_percent=296;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"29.6 %"));
+  panel_store(&live,0x84,680,live.now_ms);s_ui_data.bms_age_ms=5000;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"68.0 %"));
+  s_ui_data.bms_age_ms=10;s_ui_data.bms.soc_percent=1001;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"68.0 %"));
+  s_ui_data.bms.soc_percent=290;s_ui_data.bms_online=false;full_modbus_panel_tick();
+  assert(!strcmp(s_modbus_view.values[2],"68.0 %"));
+  live=saved;s_ui_data=old;full_modbus_panel_tick();
+  puts("PASS battery details: 2.9 -> 29.0, zero, tenths, missing register, expired, invalid, offline");
+ }
  user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==2);
  user_key(DIRECT_KEY_LEFT);assert(s_modbus_ui.detail==1);
  user_key(DIRECT_KEY_UP);assert(s_modbus_ui.detail==0);
@@ -288,7 +460,7 @@ static void user_journey(void){
  s_ui_data.bms_online=false;s_ui_data.bms_received=true;
  full_modbus_panel_tick();
  assert((s_modbus_view.stale_rows&7)==7);
- assert(find_label(lv_scr_act(),"BBJ (0x7C)  * 上次数据",29));
+ assert(find_label(lv_scr_act(),"比比赞  * 上次数据",29));
  assert(find_label(lv_scr_act(),"26.17 V*",50));
  save_frame("lvgl_detail_battery_held");
  s_ui_data.bms_received=false;
@@ -305,7 +477,7 @@ static void user_journey(void){
  save_frame("lvgl_detail_temperature");
  user_key(DIRECT_KEY_RIGHT);user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_RIGHT);
  assert(s_modbus_active && s_modbus_ui.detail==7);
- assert(!strcmp(s_modbus_view.values[0],"宽电压范围") && !strcmp(s_modbus_view.values[2],"光伏与市电"));
+ assert(!strcmp(s_modbus_view.values[0],"家用设备模式(APP)") && !strcmp(s_modbus_view.values[2],"光伏与市电"));
  save_frame("lvgl_detail_modes");
  user_key(DIRECT_KEY_RIGHT);assert(s_modbus_active && s_modbus_ui.detail==7);
  panel_store(&live,0x97,1050,live.now_ms);
@@ -322,6 +494,12 @@ static void user_journey(void){
  for(unsigned i=0;i<sizeof(detail_test_regs)/sizeof(*detail_test_regs);i++)panel_invalidate(&live,detail_test_regs[i]);
  user_key(DIRECT_KEY_LEFT);full_modbus_panel_tick();
  assert(s_modbus_ui.page==PANEL_PAGE_ALARMS&&strstr(s_modbus_view.rows[0],"尚未收到"));
+ local_alarms=PANEL_ALARM_LOCAL_MASK(PANEL_ALARM_STORAGE);
+ full_modbus_panel_tick();
+ assert(s_modbus_view.alert && !s_modbus_view.fault_rows);
+ label_bounds("面板 4A04 告警存储写入失败",83);
+ puts("PASS local panel alarm is visible on the LVGL alarm page");fflush(stdout);
+ local_alarms=0;
  panel_store(&live,0x46,1U<<4,live.now_ms);
  panel_store(&live,0x47,0,live.now_ms);
  panel_store(&live,0x48,1U<<6,live.now_ms);
@@ -329,8 +507,22 @@ static void user_journey(void){
  full_modbus_panel_tick();
  assert(s_modbus_view.alarm_list && s_modbus_view.alert && (s_modbus_view.fault_rows&(1U<<2)));
  assert(!strcmp(s_modbus_view.rows[0],"当前 2  /  上次 1"));
- assert((s_modbus_view.stale_rows&(1U<<4)) && strstr(s_modbus_view.rows[4],"历史"));
+ assert((s_modbus_view.stale_rows&(1U<<4)) && strstr(s_modbus_view.rows[4],"上次"));
  save_frame("lvgl_alarms");
+ light_preview(&s_modbus_view,live.now_ms,"lvgl_alarms_light");
+ alarm_history.count=1;
+ alarm_history.entries[0]=(panel_alarm_history_row_t){.code=PANEL_ALARM_STORAGE,
+     .occurred=1800000000,.recovered=1800000300,.closed=true};
+ user_key(DIRECT_KEY_ENTER);
+ assert(s_modbus_ui.page==PANEL_PAGE_ALARM_HISTORY && s_modbus_active);
+ label_bounds("历史告警",0);
+ label_bounds("1/1",0);
+ label_bounds("4A04 告警存储写入失败",83);
+ assert(find_label(lv_scr_act(),s_modbus_view.rows[3],109));
+ assert(find_label(lv_scr_act(),s_modbus_view.rows[4],135));
+ user_key(DIRECT_KEY_BACK);
+ assert(s_modbus_ui.page==PANEL_PAGE_ALARMS && s_modbus_active);
+ puts("PASS alarm history is readable and returns to current alarms");fflush(stdout);
  for(unsigned reg=0x46;reg<=0x49;reg++)panel_invalidate(&live,reg);
  user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME);
  user_key(DIRECT_KEY_ENTER);user_key(DIRECT_KEY_ENTER);
@@ -376,16 +568,31 @@ static void user_journey(void){
  direct_ui_view_t appearance_view;direct_ui_build(&s_ui,&s_ui_data,&appearance_view);
  panel_lvgl_show_local(&s_ui,&s_ui_data,&appearance_view,NULL,NULL,false,false);
  panel_lvgl_refresh(live.now_ms,false);save_frame("lvgl_appearance_retry");
- fail_save=false;user_key(DIRECT_KEY_ENTER);
+ /* Weather and BLE handovers reserve network resources with an idle OTA snapshot. */
+ fail_save=false;ota_busy_stub=true;
+ s_ui.selected=0;user_key(DIRECT_KEY_RIGHT);
+ user_key(DIRECT_KEY_ENTER);
  assert(backlight==90&&s_saved_display.brightness==90&&!strcmp(s_ui.message,"Appearance saved"));
+ assert((s_saved_style&1U)!=0);
+ ota_upgrading_stub=true;
+ user_key(DIRECT_KEY_LEFT);user_key(DIRECT_KEY_ENTER);
+ assert((s_saved_style&1U)!=0&&!strcmp(s_ui.message,"Settings busy / retry"));
+ ota_upgrading_stub=false;
+ user_key(DIRECT_KEY_RIGHT); /* Restore the saved theme in the editor. */
+ ota_busy_stub=false;s_ui.selected=2;
  user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_LEFT);
  assert(s_ui.time_fields[2]==36&&saved_feedback.led_brightness==24);
+ unsigned previews_before=preview_calls;
  user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_LEFT);
+ assert(preview_calls==previews_before+1 && preview_percent==100);
  assert(s_ui.time_fields[3]==PANEL_BEEP_LONG&&saved_feedback.beep_mode==PANEL_BEEP_NORMAL);
  user_key(DIRECT_KEY_ENTER);
  assert(saved_feedback.led_brightness==36&&saved_feedback.beep_mode==PANEL_BEEP_LONG);
- user_key(DIRECT_KEY_LEFT);assert(s_ui.time_fields[3]==PANEL_BEEP_OFF);
- user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_SUBMENU&&s_ui.selected==0);
+ user_key(DIRECT_KEY_LEFT);assert(s_ui.time_fields[3]==PANEL_BEEP_OFF && !preview_percent);
+ user_key(DIRECT_KEY_LEFT);assert(s_ui.time_fields[3]==PANEL_BEEP_LOW && preview_percent==6);
+ user_key(DIRECT_KEY_LEFT);assert(s_ui.time_fields[3]==PANEL_BEEP_MEDIUM && preview_percent==20);
+ assert(saved_feedback.beep_mode==PANEL_BEEP_HIGH);
+ user_key(DIRECT_KEY_BACK);assert(!preview_percent);assert(s_ui.page==UI_SUBMENU&&s_ui.selected==0);
  assert(saved_feedback.beep_mode==PANEL_BEEP_LONG);
  user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_MENU&&s_ui.selected==4);
  user_key(DIRECT_KEY_LEFT);user_key(DIRECT_KEY_LEFT);
@@ -479,15 +686,263 @@ static void user_journey(void){
  user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME);
  puts("PASS user journey: home, live data, alarms, display save failure/retry, disconnect/recovery, parameter rejection/readback and back to home");
 }
-int main(void){
+static void verify_brand_splash(uint32_t now){
+ /* Sample opaque pixels of the supplied horizontal logo at 276x49 on the LCD. */
+ enum {BLUE_PIXEL=130*320+32, GREEN_PIXEL=115*320+88,
+       GAP_PIXEL=119*320+104, CHINESE_PIXEL=103*320+126, ENGLISH_PIXEL=121*320+273};
+ static const unsigned times[]={0,100,200,350,500,650,800,950,1100,1350,1500,1600,1700};
+ for(unsigned light=0;light<2;light++){
+  uint32_t start=now+light*3000;
+  panel_lvgl_refresh(start,false);panel_lvgl_splash(light!=0);
+  uint16_t bg=lv_color_hex(light?0xffffff:0x050507).full;
+  uint16_t text=lv_color_hex(light?0x000000:0xffffff).full;
+  uint16_t sweep_text=0;
+  for(unsigned step=0;step<sizeof(times)/sizeof(*times);step++){
+   unsigned t=times[step];panel_lvgl_refresh(start+t,step==0);assert_clean_frame(start+t);
+   char name[64];snprintf(name,sizeof(name),"lvgl_boot_%s_%04u",light?"light":"dark",t);save_frame(name);
+   if(t==0 || t==1700){
+    for(unsigned i=0;i<320*240;i++)assert(framebuffer[i]==bg);
+   }
+   if(t==650){
+    assert(framebuffer[CHINESE_PIXEL]==text);
+    sweep_text=framebuffer[ENGLISH_PIXEL];
+    assert(sweep_text!=text && sweep_text!=bg);
+   }
+   if(t==1100){
+    uint16_t blue=framebuffer[BLUE_PIXEL],green=framebuffer[GREEN_PIXEL];
+    assert((blue&31)>26 && ((blue>>5)&63)>25 && (blue>>11)<4);
+    assert(((green>>5)&63)>53 && (green&31)>18 && (green>>11)<13);
+    assert(framebuffer[GAP_PIXEL]==bg);
+    assert(framebuffer[CHINESE_PIXEL]==text && framebuffer[ENGLISH_PIXEL]==text);
+    for(unsigned y=0;y<240;y++)for(unsigned x=0;x<320;x++){
+     if(x<22 || x>=298 || y<95 || y>=144)assert(framebuffer[y*320+x]==bg);
+    }
+   }
+  }
+ }
+ puts("PASS LVGL brand splash: new horizontal logo, blue/green icon, bilingual wordmark, light/dark, sweep and fade");
+}
+
+static void render_light_icons(uint32_t now){
+ const direct_ui_state_t menu={.page=UI_MENU};
+ direct_ui_data_t data={.theme_light=true,.language_zh=true};
+ direct_ui_view_t local;
+ direct_ui_build(&menu,&data,&local);
+ panel_lvgl_show_local(&menu,&data,&local,NULL,NULL,false,false);
+ panel_lvgl_refresh(now,true);save_frame("lvgl_menu_light");
+ unsigned start_pixels=flushed_pixels;
+ direct_ui_state_t inverter=menu;inverter.selected=1;
+ direct_ui_build(&inverter,&data,&local);
+ panel_lvgl_show_local(&inverter,&data,&local,NULL,NULL,false,false);
+ panel_lvgl_refresh(now,false);
+ printf("Menu focus move: %u pixels\n",flushed_pixels-start_pixels);
+ assert(flushed_pixels>start_pixels && flushed_pixels-start_pixels<40000);
+ assert_clean_frame(now);save_frame("theme_menu_light");
+ start_pixels=flushed_pixels;
+ panel_lvgl_show_local(&inverter,&data,&local,NULL,NULL,false,false);
+ panel_lvgl_refresh(now+20,false);assert(flushed_pixels==start_pixels);
+
+ panel_ui_t detail;panel_ui_init(&detail);detail.page=PANEL_PAGE_DETAIL_GROUPS;
+ panel_view_t view;panel_ui_view(&detail,&live,&view);view.theme_light=true;
+ panel_lvgl_show_modbus(&view);
+ panel_lvgl_refresh(now+30,true);save_frame("lvgl_detail_groups_light");
+ start_pixels=flushed_pixels;
+ view.selected=1;panel_lvgl_show_modbus(&view);panel_lvgl_refresh(now+30,false);
+ printf("Detail group move: %u pixels\n",flushed_pixels-start_pixels);
+ assert(flushed_pixels>start_pixels && flushed_pixels-start_pixels<17000);
+ assert_clean_frame(now+30);
+
+ const direct_ui_state_t home={.page=UI_HOME};
+ panel_lvgl_show_home(&home,&data,NULL);
+ panel_lvgl_refresh(now+60,true);save_frame("lvgl_bluetooth_light_disconnected");
+ data.bluetooth_connected=true;
+ panel_lvgl_show_home(&home,&data,NULL);
+ panel_lvgl_refresh(now+70,false);save_frame("lvgl_bluetooth_light_connected");
+ assert_clean_frame(now+70);
+ data.bluetooth_connected=false;
+ panel_lvgl_show_home(&home,&data,NULL);
+ panel_lvgl_refresh(now+80,false);save_frame("lvgl_bluetooth_light_after_disconnect");
+ assert_clean_frame(now+80);
+}
+
+static void verify_auto_home(void){
+ panel_snapshot_t old=live;
+ live.config.profile_override=PANEL_PROFILE_3KU;
+ live.now_ms+=100;panel_store(&live,0x42,2,live.now_ms);panel_store(&live,0x351,1U<<13,live.now_ms);
+ s_ui_data.language_zh=true;s_ui_data.theme_light=true;s_preview_style=3;
+ direct_ui_init(&s_ui);s_ui.page=UI_MENU;s_ui.selected=4;s_modbus_active=false;
+ user_key(DIRECT_KEY_ENTER);user_key(DIRECT_KEY_UP);user_key(DIRECT_KEY_UP);
+ direct_ui_view_t aux;direct_ui_build(&s_ui,&s_ui_data,&aux);
+ panel_lvgl_show_local(&s_ui,&s_ui_data,&aux,NULL,NULL,false,false);
+ panel_lvgl_refresh(live.now_ms,true);
+ assert(find_label(lv_scr_act(),"自动返回首页",0));
+ save_frame("lvgl_aux_return");
+ user_key(DIRECT_KEY_ENTER);
+ assert(find_label(lv_scr_act(),"自动返回首页",0));
+ save_frame("lvgl_auto_home");
+ assert(s_modbus_active && s_modbus_ui.page==PANEL_PAGE_SETTINGS &&
+        panel_setting(s_modbus_ui.selected)->address==0x4131);
+ user_key(DIRECT_KEY_BACK);assert(!s_modbus_active && s_ui.page==UI_SUBMENU);
+ s_last_input=UINT32_MAX-30000U;live.now_ms=s_last_input+59999U;
+ panel_store(&live,0x351,1U<<13,live.now_ms);
+ panel_auto_home_tick(false);assert(s_ui.page==UI_SUBMENU);
+ live.now_ms++;panel_auto_home_tick(true);assert(s_ui.page==UI_SUBMENU);
+ s_ui.editing=true;panel_auto_home_tick(false);assert(s_ui.page==UI_SUBMENU);
+ s_ui.editing=false;s_ui.page=UI_APPEARANCE;panel_auto_home_tick(false);assert(s_ui.page==UI_APPEARANCE);
+ s_ui.page=UI_MENU;panel_auto_home_tick(false);assert(s_ui.page==UI_HOME);
+ s_ui.page=UI_SUBMENU;panel_store(&live,0x351,0,live.now_ms);
+ panel_auto_home_tick(false);assert(s_ui.page==UI_SUBMENU);
+ panel_store(&live,0x351,0xffff,live.now_ms);panel_auto_home_tick(false);assert(s_ui.page==UI_SUBMENU);
+ s_modbus_active=true;s_modbus_snapshot=live;panel_ui_init(&s_modbus_ui);
+ s_modbus_ui.page=PANEL_PAGE_POWER;s_modbus_ui.review=true;
+ panel_store(&s_modbus_snapshot,0x351,1U<<13,live.now_ms);
+ panel_auto_home_tick(false);assert(s_modbus_active);
+ s_modbus_ui.review=false;s_modbus_ui.pending=true;panel_auto_home_tick(false);assert(s_modbus_active);
+ s_modbus_ui.pending=false;panel_auto_home_tick(false);assert(!s_modbus_active && s_ui.page==UI_HOME);
+ s_ui.page=UI_MENU;live.context_generation++;panel_invalidate(&live,0x351);
+ panel_auto_home_tick(false);assert(s_ui.page==UI_MENU);
+ live=old;s_last_input=live.now_ms;direct_ui_init(&s_ui);
+ puts("PASS auto home: real shortcut, disabled, protection, context, 60s, wrap and Modbus review");
+}
+static void verify_deep_scan(void){
+ panel_snapshot_t saved=live;
+ s_modbus_active=true;s_modbus_root=PANEL_PAGE_COMM;panel_ui_init(&s_modbus_ui);
+ s_modbus_ui.page=PANEL_PAGE_COMM;s_modbus_ui.selected=5;
+ live.config.address=1;live.config.baud=9600;live.command_busy=false;live.scanning=false;
+ live.scan_found=0;live.scan_matches=0;s_preview_style=2;
+ next_key_stamp=0;following_key_stamp=0;live.now_ms+=100;full_modbus_panel_tick();save_frame("deep60_menu");
+ user_key(DIRECT_KEY_ENTER);assert(s_modbus_ui.review);save_frame("deep60_review");
+ user_key(DIRECT_KEY_ENTER);assert(!deep_requests); /* queued before the review */
+ live.now_ms+=100;user_key(DIRECT_KEY_ENTER);assert(deep_requests==1);
+ live.scanning=true;live.command_busy=true;live.scan_address=2;live.scan_round=2;
+ full_modbus_panel_tick();save_frame("deep60_progress");
+ live.scanning=false;live.command_busy=false;live.scan_matches=2;live.scan_found=2;live.scan_mode=2;live.scan_round=0;
+ panel_result_record(&live,live.command_sequence,PANEL_WRITE_IDLE,0);
+ full_modbus_panel_tick();assert(s_modbus_ui.scan_offer==2 && !s_modbus_ui.review);
+ save_frame("deep60_found");
+ unsigned prior=link_config_sequence;
+ live.now_ms+=100;user_key(DIRECT_KEY_ENTER);assert(s_modbus_ui.review);save_frame("deep60_confirm");
+ assert(strstr(s_modbus_view.subtitle,"0001"));
+ s_preview_style=1;full_modbus_panel_tick();save_frame("deep60_confirm_en");
+ live.now_ms+=100;next_repeated=true;user_key(DIRECT_KEY_ENTER);
+ assert(link_config_sequence==prior && live.config.address==1);
+ user_key(DIRECT_KEY_BACK);assert(!s_modbus_ui.review && !s_modbus_ui.scan_offer);
+ live.scan_found=0;live.scan_matches=511;full_modbus_panel_tick();save_frame("deep60_many");
+ assert(strstr(s_modbus_view.rows[6],"1 2 3 4 5 6 7 8 9"));
+ live=saved;s_modbus_active=false;panel_ui_init(&s_modbus_ui);
+ puts("PASS deep scan LCD: manual launch, no queued save, read-only result, repeat suppression, cancel, multiple IDs");
+}
+static void verify_uart_polarity_keys(void){
+ live.config.wiring=PANEL_WIRING_HARDWARE;
+ direct_ui_init(&s_ui);s_ui.page=UI_MENU;s_ui.selected=4;
+ s_preview_style=2;
+ user_key(DIRECT_KEY_ENTER);assert(s_ui.page==UI_SUBMENU && !s_modbus_active);
+ user_key(DIRECT_KEY_UP);
+ user_key(DIRECT_KEY_ENTER);assert(s_modbus_active && s_modbus_ui.page==PANEL_PAGE_DIAG);
+ assert(label_bounds("GPIO1 TX / GPIO0 RX  INV OFF",28).x2<320);
+ user_key(DIRECT_KEY_ENTER);assert(!s_modbus_ui.editing && !s_modbus_ui.review && !s_modbus_ui.pending);
+ assert(s_modbus_ui.detail==10);
+ user_key(DIRECT_KEY_ENTER);assert(s_modbus_ui.detail==0);
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==1);
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==2 && strstr(s_modbus_view.rows[1],"ms"));
+ save_frame("lvgl_diagnostics_health");
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==3 && strstr(s_modbus_view.rows[0],"BMS"));
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==4 && strstr(s_modbus_view.subtitle,"Wh"));
+ save_frame("lvgl_diagnostics_week");
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==5);
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==6 && strstr(s_modbus_view.rows[1],"00000004"));
+ save_frame("lvgl_diagnostics_history");
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==7 && strstr(s_modbus_view.rows[0],"#22"));
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==8 && strstr(s_modbus_view.rows[1],"900 B"));
+ save_frame("lvgl_diagnostics_tasks");
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==9 && strstr(s_modbus_view.rows[3],"Queue"));
+ save_frame("lvgl_diagnostics_lcd");
+ panel_snapshot_t before_parallel=live;
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==10 && !strcmp(s_modbus_view.values[3],"--"));
+ live.config=(panel_config_t){.address=1,.baud=9600};
+ live.auto_profile=live.detected_profile=PANEL_PROFILE_6KU_PARALLEL;
+ live.scanning=false;
+ panel_store(&live,0x38,1,live.now_ms);panel_store(&live,0x39,0x11,live.now_ms);
+ panel_store(&live,0x42,3,live.now_ms);panel_store(&live,0x141,1,live.now_ms);
+ for(int k=0x46;k<=0x49;k++)panel_store(&live,k,0,live.now_ms);
+ panel_store(&live,0x59,(uint16_t)-25,live.now_ms);panel_store(&live,0x5b,2340,live.now_ms);
+ rx_sample.status_rx=(exchange_trace_t){.valid=true,.address=1,.reply_id=2,.start=0x41,.count=4,.bytes=13,.head_length=13,
+   .at_ms=live.now_ms,.result="UNMATCHED_RX",.head={2,3,8,0,0,0,2,0,0,0,0,0xe3,0x53}};
+ rx_sample.context=live.context_generation;rx_sample.unmatched=27;rx_sample.have_ok=true;rx_sample.ok_ms=live.now_ms-3000U;
+ rx_sample.parallel=(panel_parallel_t){.address=1,.context=live.context_generation,.identity={1,0x11},
+     .valid=15,.mode=1,.system={1,2,8,0,0},.ac={2300,2055,5000,472},.total={155,472}};
+ for(unsigned k=0;k<4;k++)rx_sample.parallel.stamp[k]=live.now_ms;
+ for(unsigned style=0;style<4;style++){
+  s_preview_style=style;full_modbus_panel_tick();
+  assert(strstr(s_modbus_view.values[6],"F02") && (s_modbus_view.fault_rows&0x50)==0x50);
+  for(unsigned k=0;k<3;k++){
+   if(k)user_key(k==1?DIRECT_KEY_DOWN:DIRECT_KEY_RIGHT);
+   char name[50];snprintf(name,sizeof(name),"lvgl_parallel_%u_%u",style,k);save_frame(name);
+   if(k==1){
+    assert(!strcmp(s_modbus_view.values[1],"4720 W") && !strcmp(s_modbus_view.values[3],"-0.25 A"));
+    assert(!strcmp(s_modbus_view.values[4],"20.55 A"));
+   }
+   if(k==2){
+    assert(strstr(s_modbus_view.subtitle,"3s") && strstr(s_modbus_view.subtitle,"0s"));
+    assert(strstr(s_modbus_view.rows[0]," 2 ") && strstr(s_modbus_view.rows[3],"UNMATCHED_RX"));
+    assert(!strcmp(s_modbus_view.rows[4],"02 03 08 00 00 00 02 00 ") && strstr(s_modbus_view.rows[5],"E3 53"));
+   }
+  }
+  user_key(DIRECT_KEY_UP);user_key(DIRECT_KEY_LEFT);assert(s_modbus_ui.detail==10);
+ }
+ s_preview_style=2;
+ live.now_ms+=9000U;full_modbus_panel_tick();
+ assert(!strcmp(s_modbus_view.values[4],"--") && !strcmp(s_modbus_view.values[6],"--"));
+ user_key(DIRECT_KEY_RIGHT);assert(!strcmp(s_modbus_view.values[1],"--"));
+ user_key(DIRECT_KEY_RIGHT);assert(s_modbus_ui.detail==12);
+ rx_sample.silent=21;rx_sample.status_rx=(exchange_trace_t){.valid=true,.address=1,.result="NO_RX",.start=0x41,.count=4,.at_ms=live.now_ms};
+ full_modbus_panel_tick();assert(strstr(s_modbus_view.rows[4],"21"));save_frame("lvgl_parallel_silent");
+ rx_sample.silent=0;
+ rx_sample.status_rx=(exchange_trace_t){.valid=true,.address=1,.result="TX_ERROR",.start=0x41,.count=4};
+ user_key(DIRECT_KEY_RIGHT);assert(!s_modbus_view.rows[4][0] && strstr(s_modbus_view.rows[3],"TX_ERROR"));
+ live=before_parallel;rx_sample=(panel_rx_sample_t){0};
+ for(int page=11;page>=0;--page){user_key(DIRECT_KEY_LEFT);assert(s_modbus_ui.detail==page);}
+ puts("PASS parallel monitor: six keys, shortcut, four styles, F02, negative current, system total, expiry, wrong address");
+ user_key(DIRECT_KEY_LEFT);assert(s_modbus_ui.detail==0);
+ assert(label_bounds("GPIO1 TX / GPIO0 RX  INV OFF",28).x2<320);
+ user_key(DIRECT_KEY_BACK);assert(!s_modbus_active && s_ui.page==UI_SUBMENU);
+ assert(s_ui.selected==direct_ui_submenu_count(4)-1);
+ puts("PASS LCD keys: read-only hardware-inverted UART0 diagnostics and page navigation");
+}
+
+int main(int argc,char **argv){
+ if(argc==2 && !strcmp(argv[1],"--light-icons-only")){
+  assert(panel_lvgl_init(s_strip_pixels,write_pixels,0));
+  render_light_icons(100);
+  return 0;
+ }
+ if(argc==2 && !strcmp(argv[1],"--splash-only")){
+  assert(panel_lvgl_init(s_strip_pixels,write_pixels,0));
+  verify_brand_splash(100);
+  return 0;
+ }
  for(int state=OTA_STATE_IDLE;state<=OTA_STATE_ROLLED_BACK;state++){
   ota_state=(OtaState)state;
   bool active=(state>=OTA_STATE_ACCEPTED && state<=OTA_STATE_CANCELLING)||state==OTA_STATE_REBOOTING;
   assert(panel_ota_active()==active);
  }
- ota_state=OTA_STATE_IDLE;assert(!panel_ota_active()); /* BLE admin lock leaves IDLE snapshot. */
- live.now_ms=1000;s_preview_style=2;live.config=(panel_config_t){1,9600,0,PANEL_PROFILE_6KU};
- panel_store(&live,0x42,3,1000);panel_ui_init(&s_modbus_ui);s_modbus_ui.page=PANEL_PAGE_POWER;
+ ota_state=OTA_STATE_DOWNLOADING;assert(panel_ota_active());
+ ota_status_unavailable=true;ota_state=OTA_STATE_IDLE;
+ assert(panel_ota_active() && panel_ota_blocks_action(false));
+ ota_status_unavailable=false;
+ assert(!panel_ota_active());
+ s_manual_recovery_pending=false;
+ ota_busy_stub=true;
+ next_key=DIRECT_KEY_ENTER;following_key=DIRECT_KEY_LCD_RESET;
+ panel_recovery_keys();
+ assert(s_manual_recovery_pending && !next_key);
+ s_manual_recovery_pending=false;ota_upgrading_stub=true;
+ assert(panel_reset_shortcut(DIRECT_KEY_LCD_RESET,0,true));
+ assert(!s_manual_recovery_pending && s_modbus_active);
+ ota_upgrading_stub=false;ota_busy_stub=false;s_modbus_active=true;
+ puts("PASS recovery keys: failed display still accepts LCD reset; OTA status contention returns immediately");
+ live.now_ms=1000;s_preview_style=2;live.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_6KU};
+ panel_store(&live,0x42,3,1000);panel_store(&live,0x58,2300,1000);panel_ui_init(&s_modbus_ui);s_modbus_ui.page=PANEL_PAGE_POWER;
  assert(panel_lvgl_init(s_strip_pixels,write_pixels,live.now_ms));
  /* Check the LVGL bitmap adapter, including odd-width row padding. */
  for(uint32_t cp=32;cp<=0xffff;cp++)if(direct_gfx_has_glyph(cp)){
@@ -503,6 +958,11 @@ int main(void){
  full_modbus_panel_tick();assert(flushed_pixels==320*240 && s_modbus_drawn);
  assert(atomic_load(&s_panel_page)==0x100U+PANEL_PAGE_POWER && atomic_load(&s_panel_frames)==1);
  unsigned first_bands=bands;full_modbus_panel_tick();assert(bands==first_bands);
+ panel_set_blank(true);assert(backlight_off);
+ fail_band=true;press(DIRECT_KEY_ENTER);
+ assert(!s_blank && backlight_off && !s_modbus_drawn && !display_enables && !s_modbus_ui.review);
+ full_modbus_panel_tick();
+ assert(!backlight_off && s_modbus_drawn && display_enables==1 && !s_modbus_ui.review);
  fail_band=true;press(DIRECT_KEY_DOWN);unsigned after_error=flushed_pixels;
  assert(!s_modbus_drawn);
  full_modbus_panel_tick();assert(flushed_pixels>=after_error+320*240 && s_modbus_drawn);
@@ -559,7 +1019,12 @@ int main(void){
  assert(cn.x1>=8 && cn.x2<156 && dn.x1>=164 && dn.x2<312);
  assert(cn.y2<cv.y1 && dn.y2<dv.y1);
  voltage_view.theme_light=true;panel_lvgl_show_modbus(&voltage_view);
- panel_lvgl_refresh(live.now_ms,true);save_frame("lvgl_voltage_editor_light");
+ panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);save_frame("lvgl_voltage_editor_light");
+ voltage_view.theme_light=false;panel_lvgl_show_modbus(&voltage_view);
+ panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);
+ assert(framebuffer[58*320+207]==lv_color_hex(0x53edc4).full);
+ assert(framebuffer[220*320+280]==lv_color_hex(0x0c3935).full);
+ puts("PASS theme: live dark/light swap, editor outline and confirmation key");
  panel_ui_t paging_ui;panel_ui_init(&paging_ui);
  paging_ui.page=PANEL_PAGE_SETTINGS;
  panel_snapshot_t settings_live=live;settings_live.config.profile_override=PANEL_PROFILE_6KU;
@@ -598,6 +1063,8 @@ int main(void){
   assert(area.x1>=x && area.x2<x+96 && area.y2<y+50);
   assert(sprite_colors((unsigned)x+35,(unsigned)y+2,26,26)>2);
  }
+ save_frame("theme_groups_zh");
+ light_preview(&groups_view,live.now_ms,"theme_groups_zh_light");
  groups.language_en=true;panel_ui_view(&groups,&live,&groups_view);panel_lvgl_show_modbus(&groups_view);
  panel_lvgl_refresh(live.now_ms,true);save_frame("lvgl_settings_groups_en");
  groups_view.theme_light=true;panel_lvgl_show_modbus(&groups_view);
@@ -631,6 +1098,7 @@ int main(void){
  panel_ui_view(&read_ui,&live,&voltage_view);
  assert(voltage_view.setting_count==5&&!strcmp(voltage_view.values[0],"20 A"));
  panel_lvgl_show_modbus(&voltage_view);panel_lvgl_refresh(live.now_ms,true);save_frame("lvgl_setting_reads");
+ light_preview(&voltage_view,live.now_ms,"lvgl_setting_reads_light");
  lv_area_t pn=label_bounds("市电充电电流",30),pv=label_bounds("20 A",30);
  assert(pn.y1==pv.y1 && pn.x2<pv.x1);
 
@@ -715,10 +1183,10 @@ int main(void){
  assert(pv_voltage.x2==load_voltage.x2);
  label_bounds("电网取电",30);label_bounds("电池充电",120);
  unsigned menu_hint_pixels=0;
- for(unsigned y=220;y<240;y++)for(unsigned x=267;x<320;x++)menu_hint_pixels+=framebuffer[y*320+x]!=lv_color_hex(0x101113).full;
+ for(unsigned y=220;y<240;y++)for(unsigned x=267;x<320;x++)menu_hint_pixels+=framebuffer[y*320+x]!=lv_color_hex(0x050507).full;
  assert(menu_hint_pixels>40);
- assert(framebuffer[233*320+53]==lv_color_hex(0x101113).full);
- assert(framebuffer[222*320+271]==lv_color_hex(0x101113).full);
+ assert(framebuffer[233*320+53]==lv_color_hex(0x050507).full);
+ assert(framebuffer[222*320+271]==lv_color_hex(0x050507).full);
  puts("PASS LVGL alignment: home titles, power and voltage form four aligned cards");
  RunParamDef measured_home=s_ui_data.run;
  s_ui_data.run.BatChgCurr=s_ui_data.run.BatDischgCurr=0;
@@ -807,9 +1275,13 @@ int main(void){
    panel_lvgl_refresh(live.now_ms+125,false);assert_clean_frame(live.now_ms+125);
    if(state==1 && page==0){
     assert(sprite_colors(19,62,48,98)>20);
-    assert(framebuffer[90*320+118]==lv_color_hex(0x29a7ff).full);
-    assert(framebuffer[90*320+298]==lv_color_hex(0x3c454d).full);
+    assert(framebuffer[90*320+118]==lv_color_hex(0x53edc4).full);
+    assert(framebuffer[90*320+298]==lv_color_hex(0x1b3037).full);
     save_frame("lvgl_bms");
+    s_ui_data.theme_light=true;panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
+    panel_lvgl_refresh(live.now_ms+125,false);assert_clean_frame(live.now_ms+125);
+    assert(framebuffer[90*320+118]==lv_color_hex(0x005f4c).full);save_frame("lvgl_bms_light");
+    s_ui_data.theme_light=false;
    }
    if(state==1 && page==2)save_frame("lvgl_bms_cells");
    if(state==2 && page==0)save_frame("lvgl_bms_offline");
@@ -840,7 +1312,7 @@ int main(void){
  lv_point_t soc_size;
  lv_txt_get_size(&soc_size,"100%",soc_font,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
  assert(lv_font_get_line_height(soc_font)==36 && soc_size.x<=lv_obj_get_width(full_soc));
- assert(framebuffer[62*320+111]==lv_color_hex(0x101113).full);
+ assert(framebuffer[62*320+111]==lv_color_hex(0x050507).full);
  save_frame("lvgl_bms_full");
  unsigned battery_submits=submits;
  s_modbus_active=false; /* Render fixtures above set local pages directly. */
@@ -862,17 +1334,24 @@ int main(void){
  direct_ui_build(&s_ui,&s_ui_data,&view);
  panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
  panel_lvgl_refresh(live.now_ms+132,true);
- assert(find_label(lv_scr_act(),"BBJ (0x7C)",0) && find_label(lv_scr_act(),"CSERGY Modbus",0));
+ assert(find_label(lv_scr_act(),"比比赞",0) && find_label(lv_scr_act(),"辰烁",0) &&
+        find_label(lv_scr_act(),"嘉佰达",0) && find_label(lv_scr_act(),"派能",0));
  assert(find_label(lv_scr_act(),"当前",0) && find_label(lv_scr_act(),"通信正常",0));
  user_key(DIRECT_KEY_DOWN);
  fail_save=true;user_key(DIRECT_KEY_ENTER);
  assert(s_ui_data.bms_protocol==PANEL_BMS_BBJ && strstr(s_ui.message,"Save failed"));
+ assert(s_ui.editing && s_ui.selected==PANEL_BMS_CSERGY);
  direct_ui_build(&s_ui,&s_ui_data,&view);
  panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
  panel_lvgl_refresh(live.now_ms+133,true);
  assert(find_label(lv_scr_act(),"保存失败请重试",0));
  fail_save=false;user_key(DIRECT_KEY_ENTER);
  assert(s_ui_data.bms_protocol==PANEL_BMS_CSERGY && submits==battery_submits);
+ direct_ui_build(&s_ui,&s_ui_data,&view);
+ panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
+ panel_lvgl_refresh(live.now_ms+133,true);
+ assert(!find_label(lv_scr_act(),"保存失败请重试",0));
+ assert(label_bounds("辰烁",0).y1==label_bounds("当前",0).y1);
  user_key(DIRECT_KEY_UP);user_key(DIRECT_KEY_ENTER);
  assert(s_ui_data.bms_protocol==PANEL_BMS_BBJ && submits==battery_submits);
  user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_BMS_PROTOCOL && !s_ui.editing);
@@ -925,61 +1404,162 @@ int main(void){
  panel_lvgl_refresh(live.now_ms+148,false);assert_clean_frame(live.now_ms+148);save_frame("lvgl_weather_english");
  weather_ui_key(DIRECT_KEY_ENTER);assert(weather_refreshes==1);
  weather_ui_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME);s_ui_data.language_zh=true;
- s_ui.page=UI_WEATHER;s_ui.detail_page=1;s_ui.editing=true;s_ui.selected=0;
- snprintf(s_wifi_password,sizeof(s_wifi_password),"Beijing");
- weather_ui_view(&view,true);panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
+ s_ui.page=UI_WEATHER;weather_ui_key(DIRECT_KEY_RIGHT);weather_ui_key(DIRECT_KEY_RIGHT);
+ assert(!s_ui.editing && s_ui.detail_page==0 && s_ui.page==UI_WEATHER);
+ weather_ui_view(&view,true);assert(!view.key_labels[KEY_RIGHT] && !view.key_labels[KEY_LEFT]);
+ panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
  panel_lvgl_refresh(live.now_ms+149,false);assert_clean_frame(live.now_ms+149);
- assert(find_label(lv_scr_act(),"Beijing|",29));save_frame("lvgl_weather_city_keyboard");
- weather_ui_key(DIRECT_KEY_BACK);
- s_ui.editing=false;s_ui.detail_page=0;
+ assert(!find_label(lv_scr_act(),"搜索城市",0));weather_ui_key(DIRECT_KEY_BACK);
  puts("PASS weather display: real home mark, seven daily rows, English, partial redraw and refresh/back keys");
- /* The shipped graphical wordmark must survive the LVGL migration exactly. */
- for(unsigned light=0;light<2;light++){
-  uint32_t start=live.now_ms+3000+light*3000;
-  panel_lvgl_refresh(start,false);panel_lvgl_splash(light!=0);
-  uint16_t bg=lv_color_hex(light?0xf4f7fc:0x101113).full;
-  unsigned logo_pixels=0;
-  static const unsigned times[]={0,100,200,350,500,650,800,950,1100,1350,1500,1600,1700};
-  for(unsigned step=0;step<sizeof(times)/sizeof(*times);step++){
-   unsigned t=times[step];panel_lvgl_refresh(start+t,step==0);assert_clean_frame(start+t);
-   char name[64];snprintf(name,sizeof(name),"lvgl_boot_%s_%04u",light?"light":"dark",t);save_frame(name);
-   unsigned non_bg=0;
-   for(unsigned i=0;i<320*240;i++)non_bg+=framebuffer[i]!=bg;
-   if(t==0 || t==1700)assert(non_bg==0);
-   if(t==1100){
-    for(unsigned part=0;part<2;part++){
-     const direct_boot_logo_part_t *a=&direct_boot_logo_parts[part];
-     uint16_t ink=lv_color_hex(part?(light?0x111d30:0xffffff):(light?0x1b3f8f:0x4a86ff)).full;
-     for(unsigned y=0;y<a->height;y++)for(unsigned x=0;x<a->width;x++){
-      if(!(a->data[y*a->stride+x/8]&(0x80>>(x%8))))continue;
-      unsigned i=((240-direct_boot_logo_height)/2+a->y_offset+y)*320+
-       (320-direct_boot_logo_width)/2+a->x_offset+x;
-      assert(framebuffer[i]==ink);logo_pixels++;
-     }
-    }
-    assert(non_bg==logo_pixels&&logo_pixels>5000);
-   }
-   if(t==650){
-    const direct_boot_logo_part_t *a=&direct_boot_logo_parts[0];
-    unsigned left=0,right=0;bool have=false;
-    for(unsigned y=0;y<a->height;y++)for(unsigned x=0;x<a->width;x++){
-     if(!(a->data[y*a->stride+x/8]&(0x80>>(x%8))))continue;
-     unsigned i=((240-direct_boot_logo_height)/2+y)*320+(320-direct_boot_logo_width)/2+x;
-     if(x<30){left=framebuffer[i];have=true;}if(x+30>a->width)right=framebuffer[i];
-    }
-    assert(have&&left!=right); /* Color travels across the original mark. */
-   }
-  }
- }
+ verify_brand_splash(live.now_ms+3000);
  s_ui.page=UI_HOME;panel_lvgl_show_local(&s_ui,&s_ui_data,&view,NULL,NULL,false,false);
  panel_lvgl_refresh(live.now_ms+10000,false);assert_clean_frame(live.now_ms+10000);
- puts("PASS LVGL brand splash: original bitmap, dark/light, grayscale-to-color sweep, fade, clean home transition");
  lv_mem_monitor_t memory;lv_mem_monitor(&memory);
  assert(setting_queries>0);
  assert(memory.total_size==LV_MEM_SIZE);
  assert(memory.free_size>=2048 && lv_mem_test()==LV_RES_OK);
  printf("PASS LVGL pool: peak %u bytes, free %u bytes\n",(unsigned)memory.max_used,(unsigned)memory.free_size);
+ assert(restarts==0);
+ const uint8_t restart_keys[]={DIRECT_KEY_UP,DIRECT_KEY_UP,DIRECT_KEY_DOWN,
+                               DIRECT_KEY_DOWN,DIRECT_KEY_LEFT,DIRECT_KEY_RIGHT};
+ s_modbus_active=true;s_modbus_ui.page=PANEL_PAGE_DIAG;
+ for(unsigned i=0;i<sizeof(restart_keys);i++){
+  live.now_ms+=250;
+  press(restart_keys[i]);
+  assert(restarts==(i==sizeof(restart_keys)-1));
+ }
+ assert(s_modbus_active && s_ui.page!=UI_FACTORY);
+ puts("PASS Modbus key sequence: final physical press restarts immediately without confirmation");
+
+ next_repeated=true;
+ press(DIRECT_KEY_RIGHT);
+ assert(restarts==1);
+ s_modbus_active=false;s_ui.page=UI_HELP;panel_set_blank(true);
+ unsigned last_enable=display_enables;
+ user_key(restart_keys[0]);assert(!s_blank && backlight_off);
+ panel_render();assert(!backlight_off && display_enables==last_enable+1 && s_have_previous);
+ for(unsigned i=1;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==1);
+
+ user_key(DIRECT_KEY_UP);
+ assert(!panel_reset_shortcut(DIRECT_KEY_UP,live.now_ms+200,false));
+ for(unsigned i=2;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==1);
+
+ user_key(DIRECT_KEY_UP);
+ live.now_ms+=3001;
+ for(unsigned i=1;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==1);
+
+ for(unsigned i=0;i<sizeof(restart_keys)-1;i++)user_key(restart_keys[i]);
+ user_key(DIRECT_KEY_DOWN); /* Wrong key interrupts the sequence. */
+ user_key(DIRECT_KEY_RIGHT);
+ assert(restarts==1);
+
+ for(unsigned i=0;i<sizeof(restart_keys)-1;i++)user_key(restart_keys[i]);
+ ota_busy_stub=true;user_key(DIRECT_KEY_RIGHT);
+ ota_busy_stub=false;user_key(DIRECT_KEY_RIGHT);
+ assert(restarts==1);
+ for(unsigned i=0;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==2 && !s_modbus_active && s_ui.page!=UI_FACTORY);
+ puts("PASS local key sequence: wake, repeats, wrong key, timeout and OTA cannot trigger restart");
  puts("PASS LVGL native runtime: real partial rendering and animation, one submit, receipt, review cancel and LCD retry");
+ verify_auto_home();
+ verify_key_time();
+ verify_uart_polarity_keys();
+ verify_deep_scan();
+ direct_ui_init(&s_ui);s_modbus_active=false;s_ui_data.home_focus=PANEL_FOCUS_FLOW;
+ s_preview_style=2;s_ui_data.language_zh=true;s_ui_data.ota_busy=false;
+ /* One coherent energy sample exercises all four flow dashboard colors. */
+ live.config.profile_override=PANEL_PROFILE_6KU;
+ const uint16_t energy_sample[][2]={{0x42,3},{0x50,2305},{0x51,477},{0x52,5001},{0x53,1100},
+  {0x58,2305},{0x59,2169},{0x5a,5001},{0x5b,5000},{0x5c,5060},{0x5d,769},{0x80,525},
+  {0x81,(uint16_t)-200},{0x84,780},{0x85,1050},{0x96,3000},{0x97,1700},{0x98,5100},
+  {0x99,0},{0x9a,0},{0x9b,0},{0xa0,5100},{0x9c,172},{0x9d,3251},{0x154,3900},{0x177,564},{0x178,540}};
+ for(unsigned i=0;i<sizeof(energy_sample)/sizeof(*energy_sample);i++)
+  assert(panel_store(&live,energy_sample[i][0],energy_sample[i][1],live.now_ms));
+ unsigned previous_restarts=restarts;
+ panel_lvgl_show_home(&s_ui,&s_ui_data,NULL);panel_lvgl_refresh(live.now_ms,true);
+ unsigned flow_start=flushed_pixels;
+ user_key(DIRECT_KEY_DOWN);
+ panel_lvgl_show_home(&s_ui,&s_ui_data,NULL);panel_lvgl_refresh(live.now_ms,false);
+ printf("Flow sidebar move: %u pixels\n",flushed_pixels-flow_start);
+ assert(flushed_pixels>flow_start && flushed_pixels-flow_start<12000);
+ assert_clean_frame(live.now_ms);
+ flow_start=flushed_pixels;
+ panel_lvgl_show_home(&s_ui,&s_ui_data,NULL);panel_lvgl_refresh(live.now_ms,false);
+ assert(flushed_pixels==flow_start);
+ memset(framebuffer,0,sizeof(framebuffer));
+ panel_lvgl_request_repaint();panel_lvgl_refresh(live.now_ms,false);
+ assert(flushed_pixels-flow_start==320*240);
+ assert(!memcmp(incremental_frame,framebuffer,sizeof(framebuffer)));
+ user_key(DIRECT_KEY_UP);
+ for(unsigned i=0;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==previous_restarts+1 && !s_modbus_active && s_ui.selected==0);
+ user_key(DIRECT_KEY_RIGHT);
+ assert(s_modbus_active && s_modbus_ui.detail==0);
+ const unsigned flow_pages[]={0,2,1,6};
+ for(unsigned i=0;i<4;i++){
+  assert(s_ui.selected==i && s_modbus_ui.detail==flow_pages[i] && s_modbus_view.key_labels[KEY_LEFT]==KEY_GO_BACK);
+  assert(s_modbus_view.key_labels[KEY_ENTER]==(i==2?KEY_BMS:KEY_NONE));
+  static const char *const frames[]={"theme_grid","theme_solar","flow_battery_detail","theme_load"};
+  static const uint32_t energy_colors[]={0x56caff,0xffcb50,0x53edc4,0xb4a5ff};
+  static const int primary[]={3,6,3,5};
+  lv_obj_t *reading=find_label(lv_scr_act(),s_modbus_view.values[primary[i]],50);
+  assert(reading && lv_obj_get_style_text_color(reading,0).full==lv_color_hex(energy_colors[i]).full);
+  assert(lv_obj_get_style_text_font(reading,0)->line_height==36);
+  assert(sprite_colors(19,62,26,26)>2);
+  assert_clean_frame(live.now_ms);save_frame(frames[i]);
+  panel_view_t day=s_modbus_view;day.theme_light=true;
+  panel_lvgl_show_modbus(&day);panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);
+  assert(framebuffer[319]==0xffff && framebuffer[54*320+12]==0xffff &&
+         framebuffer[110*320+12]==0xffff && framebuffer[222*320+2]==0xffff);
+  static const uint32_t day_color[]={0x006799,0x935300,0x00674f,0x61479f};
+  reading=find_label(lv_scr_act(),day.values[primary[i]],50);
+  assert(reading && lv_obj_get_style_text_color(reading,0).full==lv_color_hex(day_color[i]).full);
+  assert(lv_obj_get_style_text_font(reading,0)->line_height==36 && sprite_colors(19,62,26,26)>2);
+  char name_day[40];snprintf(name_day,sizeof(name_day),"%s_light",frames[i]);save_frame(name_day);
+  panel_lvgl_show_modbus(&s_modbus_view);panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);
+  if(i==0){
+   panel_view_t long_reading=s_modbus_view;
+   long_reading.language_en=true;
+   strcpy(long_reading.rows[3],"Exporting to grid");
+   strcpy(long_reading.values[3],"-32768 W");
+   long_reading.stale_rows|=1U<<3;
+   panel_lvgl_show_modbus(&long_reading);panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);
+   lv_obj_t *old=find_label(lv_scr_act(),"-32768 W*",50);
+   assert(old && lv_obj_get_style_text_color(old,0).full==lv_color_hex(0xa8bccb).full);
+   lv_area_t name=label_bounds(long_reading.rows[3],50),value=label_bounds("-32768 W*",50);
+   assert((name.x2<value.x1 || name.y2<value.y1) && value.y2<100 && value.x2<312);
+   save_frame("theme_long_en");
+   panel_lvgl_show_modbus(&s_modbus_view);panel_lvgl_refresh(live.now_ms,false);assert_clean_frame(live.now_ms);
+  }
+  user_key(DIRECT_KEY_DOWN);
+ }
+ assert(s_ui.selected==0 && s_modbus_ui.detail==0);
+ user_key(DIRECT_KEY_UP);user_key(DIRECT_KEY_LEFT);
+ assert(!s_modbus_active && s_ui.page==UI_HOME && s_ui.selected==PANEL_FLOW_LOAD);
+ user_key(DIRECT_KEY_UP);user_key(DIRECT_KEY_ENTER);user_key(DIRECT_KEY_ENTER);
+ assert(!s_modbus_active && s_ui.page==UI_BMS);
+ user_key(DIRECT_KEY_BACK);assert(s_modbus_active && s_modbus_ui.page==PANEL_PAGE_DETAILS && s_modbus_ui.detail==1);
+ user_key(DIRECT_KEY_BACK);assert(!s_modbus_active && s_ui.page==UI_HOME && s_ui.selected==PANEL_FLOW_BATTERY);
+ user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_ENTER);
+ assert(s_ui.page==UI_FLOW_STATUS && s_ui.selected==FLOW_ALARMS);
+ user_key(DIRECT_KEY_ENTER);assert(s_modbus_active && s_modbus_ui.page==PANEL_PAGE_ALARMS);
+ user_key(DIRECT_KEY_BACK);assert(!s_modbus_active && s_ui.page==UI_FLOW_STATUS);
+ user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_ENTER);assert(s_modbus_active && s_modbus_ui.detail==7);
+ user_key(DIRECT_KEY_DOWN);assert(s_modbus_ui.detail==7);
+ user_key(DIRECT_KEY_LEFT);user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_ENTER);
+ assert(s_ui.page==UI_BMS);user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_FLOW_STATUS && s_ui.selected==FLOW_BMS);
+ user_key(DIRECT_KEY_DOWN);user_key(DIRECT_KEY_ENTER);assert(s_ui.page==UI_WEATHER);
+ weather_ui_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_FLOW_STATUS && s_ui.selected==FLOW_WEATHER);
+ user_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME && s_ui.selected==PANEL_FLOW_STATUS);
+ for(unsigned i=0;i<sizeof(restart_keys);i++)user_key(restart_keys[i]);
+ assert(restarts==previous_restarts+2 && !s_modbus_active);
+ puts("PASS flow navigation and restart: four scoped details, status, BMS, alarms, weather, focus restored");
+ s_ui_data.home_focus=PANEL_FOCUS_POWER;
+ render_light_icons(live.now_ms+500);
+ return 0;
 }
 '''
 path=root/'tmp/native_runtime_test.c';path.write_text(test,encoding='utf-8')
@@ -992,28 +1572,32 @@ lvgl_flags=['-I'+str(lvgl),'-DPANEL_LVGL_HOST_TEST=1','-DLV_CONF_PATH='+conf.as_
 def compile_lvgl(source):
     target=obj_dir/(source.relative_to(lvgl).as_posix().replace('/','_')+'.o')
     if not target.exists() or target.stat().st_mtime < max(source.stat().st_mtime,conf.stat().st_mtime):
-        subprocess.run([sys.argv[1],'-std=c11','-Os',*lvgl_flags,'-c',str(source),'-o',str(target)],check=True)
+        subprocess.run([sys.argv[1],'-save-temps=obj','-std=c11','-Os',*lvgl_flags,'-c',str(source),'-o',str(target)],check=True)
     return target
 with ThreadPoolExecutor(max_workers=6) as pool:
     objects=list(pool.map(compile_lvgl,sorted(p for p in (lvgl/'src').rglob('*.c') if p.name!='qrcodegen.c')))
 exe=root/'tmp/native_runtime_test.exe'
-subprocess.run([sys.argv[1],'-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',
+subprocess.run([sys.argv[1],'-save-temps=obj','-std=c11','-Wall','-Wextra','-Werror','-Wno-misleading-indentation',
  *lvgl_flags,'-I'+str(shared.parent/'onboarding'),'-I'+str(root.parent/'esp32_direct/components/qrcodegen'),
  '-I'+str(root/'main'),'-I'+str(root/'full'),'-I'+str(shared),'-I'+str(shared.parent/'ota'),
  '-I'+str(shared.parent/'telemetry'),str(path),str(root/'main/panel_ui.c'),str(root/'main/panel_locale.c'),
  str(root/'main/panel_model.c'),str(root/'main/panel_catalog.c'),str(root/'full/full_modbus_map.c'),str(shared/'direct_gfx.c'),
  str(root/'main/panel_fonts.c'),str(root/'main/panel_display_settings.c'),str(root/'full/direct_ui.c'),
- str(root/'full/panel_lvgl.c'),str(root/'full/panel_home_art.c'),str(root/'full/direct_ui_locale.c'),str(shared/'direct_home.c'),str(shared/'direct_boot_logo.c'),
+ str(root/'full/panel_lvgl.c'),str(root/'full/panel_home_art.c'),str(root/'full/direct_ui_locale.c'),str(shared/'direct_home.c'),
  str(shared.parent/'onboarding/onboarding_qr.c'),str(root.parent/'esp32_direct/components/qrcodegen/qrcodegen.c'),
  *map(str,objects),'-o',str(exe)],check=True)
-subprocess.run([str(exe)],cwd=root,check=True)
+subprocess.run([str(exe),*sys.argv[2:]],cwd=root,check=True)
+if sys.argv[2:] == ['--splash-only']:
+    sys.exit(0)
 
 # Check the icon pixels after LVGL applies the palette and converts to RGB565.
-encoding, dimensions, depth, pixels = (root/'tmp/lvgl_settings_groups_light.ppm').read_bytes().split(b'\n', 3)
-assert (encoding, dimensions, depth) == (b'P6', b'320 240', b'255')
+def read_frame(name):
+    encoding, dimensions, depth, pixels = (root/'tmp'/f'{name}.ppm').read_bytes().split(b'\n', 3)
+    assert (encoding, dimensions, depth) == (b'P6', b'320 240', b'255')
+    return pixels
 
 
-def pixel(x, y):
+def pixel(pixels, x, y):
     start = (y * 320 + x) * 3
     return pixels[start:start+3]
 
@@ -1029,17 +1613,45 @@ def contrast(first, second):
     return (light + 0.05) / (dark + 0.05)
 
 
-selected_background = pixel(8 + 2 * 104 + 35, 52 + 2 * 55 + 2)
+def check_light_icons(frame, positions):
+    pixels = read_frame(frame)
+    backgrounds = {pixel(pixels, x, y) for x, y in positions}
+    assert len(backgrounds) == 2, f'{frame} must show both a normal and a selected tile'
+    for x, y in positions:
+        colors = {pixel(pixels, x + col, y + row) for row in range(34) for col in range(34)} - backgrounds
+        assert colors, f'{frame} icon at ({x}, {y}) is empty'
+        minimum = min(contrast(color, fill) for color in colors for fill in backgrounds)
+        assert minimum >= 3, f'{frame} icon at ({x}, {y}) has only {minimum:.2f}:1 contrast'
+
+
+check_light_icons('lvgl_menu_light', [(155, 47), (248, 47), (155, 137), (248, 137)])
+check_light_icons('lvgl_detail_groups_light', [(14 + i % 2 * 156, 51 + i // 2 * 42) for i in range(8)])
+print('PASS main menu and live data icons: at least 3:1 contrast on normal and selected light tiles')
+
+disconnected = read_frame('lvgl_bluetooth_light_disconnected')
+connected = read_frame('lvgl_bluetooth_light_connected')
+header = pixel(disconnected, 296, 12)
+badge = pixel(connected, 296, 12)
+assert contrast(badge, header) >= 3, 'Connected Bluetooth must stand out from the light header'
+assert contrast(pixel(connected, 303, 10), badge) >= 4.5
+assert contrast(pixel(disconnected, 303, 10), header) >= 4.5
+assert read_frame('lvgl_bluetooth_light_after_disconnect') == disconnected
+print('PASS light Bluetooth icon: clear connected/disconnected states and clean partial redraw')
+if sys.argv[2:] == ['--light-icons-only']:
+    sys.exit(0)
+
+pixels = read_frame('lvgl_settings_groups_light')
+selected_background = pixel(pixels, 8 + 2 * 104 + 35, 52 + 2 * 55 + 2)
 silhouettes = []
 for index in range(9):
     x, y = 8 + index % 3 * 104 + 35, 52 + index // 3 * 55 + 2
-    background = pixel(x, y)
-    colors = {pixel(x + col, y + row) for row in range(26) for col in range(26)} - {background}
+    background = pixel(pixels, x, y)
+    colors = {pixel(pixels, x + col, y + row) for row in range(26) for col in range(26)} - {background}
     assert colors, f'Settings icon {index + 1} is empty'
     minimum = min(contrast(color, fill) for color in colors for fill in (background, selected_background))
     assert minimum >= 3, f'Settings icon {index + 1} has only {minimum:.2f}:1 contrast on light tiles'
     silhouettes.append({(col, row) for row in range(26) for col in range(26)
-                        if pixel(x + col, y + row) != background})
+                        if pixel(pixels, x + col, y + row) != background})
 
 parallel, dual_output = silhouettes[7:9]
 assert len(parallel & dual_output) * 4 < len(parallel | dual_output) * 3, \

@@ -132,7 +132,7 @@ static bool batch_name(const char *name) {
     return true;
 }
 
-static bool cache_partition_blank(void) {
+bool offline_cache_partition_blank(void) {
     const esp_partition_t *p=esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
         ESP_PARTITION_SUBTYPE_DATA_SPIFFS,SPIFFS_PARTITION);
     if (!p) return false;
@@ -174,6 +174,10 @@ static uint32_t find_min_seq(void) {
     closedir(dir);
     return min_seq;
 }
+
+#ifdef PANEL_SLOT_REUSE
+#include "panel_spare.inc"
+#endif
 
 /* Count total messages across all batch files (expensive, use sparingly) */
 static uint32_t count_all_messages(void) {
@@ -270,6 +274,7 @@ static void cleanup_expired(void) {
     }
 }
 
+#ifndef PANEL_SLOT_REUSE
 /* Evict oldest files if we have too many */
 static void evict_if_needed(void) {
     bool changed = false;
@@ -287,6 +292,7 @@ static void evict_if_needed(void) {
     }
 }
 
+#endif
 /* ---- Internal: read one batch file into cJSON array (caller holds mutex) ---- */
 static cJSON *read_batch_file(const char *path) {
     FILE *f = fopen(path, "r");
@@ -311,6 +317,7 @@ static cJSON *read_batch_file(const char *path) {
 
 /* ---- Internal: flush batch buffer to SPIFFS ---- */
 
+#ifndef PANEL_SLOT_REUSE
 /* SPIFFS 满时删除最旧的批次文件腾出空间 */
 static void evict_oldest_batch(void) {
     uint32_t min_seq = find_min_seq();
@@ -324,10 +331,26 @@ static void evict_oldest_batch(void) {
     }
 }
 
+#endif
+
 static esp_err_t flush_batch(void) {
     if (s_batch_count == 0) return ESP_OK;
 
+#ifdef PANEL_SLOT_REUSE
+    /* Keep ordering across the two stores. Stop before SPIFFS GC thrashes.
+     * Do not evict an older record to make a pending OTA possible. */
+    size_t capacity=0,used=0;
+    if(spare.owned)return ESP_FAIL;
+    if(!spare.scanned){
+        const esp_partition_t *p=spare_partition(false);
+        if(p && !spare_scan(p))return ESP_FAIL;
+    }
+    if(!primary_mounted || spare.count || s_total_msgs>=MAX_CACHE_FILES ||
+       esp_spiffs_info(SPIFFS_PARTITION,&capacity,&used)!=ESP_OK ||
+       used>=capacity*3/4)goto overflow;
+#else
     evict_if_needed();
+#endif
 
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return ESP_FAIL;
@@ -369,14 +392,25 @@ static esp_err_t flush_batch(void) {
         }
         if (!synced) {
             remove(temporary);
+#ifdef PANEL_SLOT_REUSE
+            break;
+#else
             if (attempt == 0) evict_oldest_batch();
+#endif
         }
     }
     free(json);
 
     if (!synced) {
+#ifdef PANEL_SLOT_REUSE
+overflow:
+        if(!spare_append(s_batch))return ESP_FAIL;
+        free(s_batch);s_batch=NULL;s_batch_count=0;
+        return ESP_OK;
+#else
         ESP_LOGE(TAG, "Failed to persist batch %s after retry", path);
         return ESP_FAIL;
+#endif
     }
 
     ESP_LOGD(TAG, "Flushed batch #%lu: %d msgs -> %s (%zu bytes)",
@@ -416,11 +450,17 @@ void offline_cache_init(void) {
         .format_if_mount_failed = false,
     };
     esp_err_t ret = esp_vfs_spiffs_register(&spiffs_cfg);
-    if (ret != ESP_OK && cache_partition_blank()) {
-        /* First installation is the only automatic format case. */
-        if (esp_spiffs_format(SPIFFS_PARTITION)==ESP_OK)
-            ret=esp_vfs_spiffs_register(&spiffs_cfg);
+    if (ret != ESP_OK && offline_cache_partition_blank()) {
+        /* On an unmounted partition esp_spiffs_format can format twice.
+         * Register once, with initialization permitted only after the full
+         * partition has been read successfully and found erased. */
+        spiffs_cfg.format_if_mount_failed = true;
+        ret = esp_vfs_spiffs_register(&spiffs_cfg);
     }
+#ifdef PANEL_SLOT_REUSE
+    primary_mounted=ret==ESP_OK;
+    if(!primary_mounted)s_initialized=true; /* retain raw journal access */
+#endif
     if (ret != ESP_OK) {
         /* Never erase historical data merely because a mount failed. Factory
          * provisioning must initialize the cache partition explicitly. */
@@ -464,6 +504,12 @@ bool offline_cache_add(const char *topic, const char *payload, uint32_t timestam
 
     if (xSemaphoreTake(s_mutex, portMAX_DELAY) != pdTRUE) return false;
 
+#ifdef PANEL_SLOT_REUSE
+    if (spare.owned || s_quiet) {
+        xSemaphoreGive(s_mutex);
+        return false;
+    }
+#endif
     /* A retained full batch must flush first: success frees s_batch, so the
      * next message needs a fresh allocation even if a buffer existed on entry. */
     if (s_batch_count >= MAX_BATCH_ITEMS && flush_batch() != ESP_OK) {
@@ -526,6 +572,10 @@ int offline_cache_count(void) {
     if (!s_initialized) return 0;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     int count = s_total_msgs + s_batch_count;
+#ifdef PANEL_SLOT_REUSE
+    if(!spare.owned && !spare.scanned)spare_scan(spare_partition(false));
+    count+=spare.count;
+#endif
     xSemaphoreGive(s_mutex);
     return count;
 }
@@ -576,6 +626,10 @@ bool offline_cache_reserve_space(size_t bytes) {
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     size_t total = 0, used = 0;
     bool ok = esp_spiffs_info(SPIFFS_PARTITION, &total, &used) == ESP_OK;
+#ifdef PANEL_SLOT_REUSE
+    /* A BMS download must not evict unacknowledged telemetry either. */
+    ok = ok && primary_mounted && used <= total && total - used >= bytes;
+#else
     while (ok && total - used < bytes) {
         uint32_t before = find_min_seq();
         if (before == UINT32_MAX) {
@@ -589,6 +643,7 @@ bool offline_cache_reserve_space(size_t bytes) {
         s_total_msgs = count_all_messages();
         save_meta();
     }
+#endif
     xSemaphoreGive(s_mutex);
     return ok;
 }
@@ -614,7 +669,18 @@ int offline_cache_flush_all(bool (*send_func)(const char *topic, const char *pay
         /* 1. 持 mutex: 找到最旧文件 + 读取内容 */
         if (xSemaphoreTake(s_mutex, pdMS_TO_TICKS(200)) != pdTRUE) break;
 
+#ifdef PANEL_SLOT_REUSE
+        if(spare.owned){xSemaphoreGive(s_mutex);break;}
+        uint32_t min_seq=primary_mounted?find_min_seq():UINT32_MAX;
+        if(min_seq==UINT32_MAX && spare.count){
+            bool ok=spare_replay(send_func);
+            xSemaphoreGive(s_mutex);
+            if(!ok){failed++;break;}
+            sent++;continue;
+        }
+#else
         uint32_t min_seq = find_min_seq();
+#endif
         if (min_seq == UINT32_MAX) {
             xSemaphoreGive(s_mutex);
             break;
@@ -641,7 +707,13 @@ int offline_cache_flush_all(bool (*send_func)(const char *topic, const char *pay
             cJSON *jp = cJSON_GetObjectItem(item, "p");
             cJSON *jts = cJSON_GetObjectItem(item, "ts");
 
+#ifdef PANEL_SLOT_REUSE
+            if(!jt || !jp || !jt->valuestring || !jp->valuestring){
+                failed++;batch_ok=false;first_unsent=i;break;
+            }
+#else
             if (!jt || !jp) continue;
+#endif
 
             if (send_func(jt->valuestring, jp->valuestring,
                           jts ? (uint32_t)jts->valuedouble : 0)) {
@@ -681,7 +753,7 @@ int offline_cache_flush_all(bool (*send_func)(const char *topic, const char *pay
             }
 
             if (batch_ok) {
-                remove(path);
+                if(remove(path)!=0){xSemaphoreGive(s_mutex);cJSON_Delete(arr);failed++;break;}
                 s_total_msgs -= (s_total_msgs >= (uint32_t)n) ? (uint32_t)n : s_total_msgs;
             }
             xSemaphoreGive(s_mutex);

@@ -188,6 +188,18 @@ int main(void){
     assert(wifi_sta_connect("replacement","replacement-password"));
     assert(starts==2); /* A stopped driver cannot produce START on its own. */
     fire(WIFI_EVENT_STA_START);assert(connects==2);
+    reset();fire(WIFI_EVENT_STA_START);
+    assert(wifi_sta_connect("saved","test-password"));
+    start_result=2;
+    for(unsigned i=0;i<WIFI_RESET_AFTER_FAILS;i++)fire(WIFI_EVENT_STA_DISCONNECTED);
+    assert(starts==1 && atomic_load(&s_restart_needed));
+    wifi_sta_poll_recovery();
+    assert(starts==2 && atomic_load(&s_restart_needed));
+    start_result=ESP_OK;
+    wifi_sta_poll_recovery();
+    assert(starts==3 && !atomic_load(&s_restart_needed));
+    fire(WIFI_EVENT_STA_START);
+    assert(atomic_load(&s_connect_inflight));
     puts("PASS actual WiFi: START/caller share one attempt; repeated setup preserves IP; reset/explicit-stop/config-error recover; successful channel survives reboot without BSSID pinning; changed credentials discard hint");
     return 0;
 }

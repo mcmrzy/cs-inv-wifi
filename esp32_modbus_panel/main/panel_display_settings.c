@@ -2,9 +2,9 @@
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #else
-#define CONFIG_PANEL_LED_BRIGHTNESS 24
+#define CONFIG_PANEL_LED_BRIGHTNESS 128
 #endif
-static panel_display_settings_t saved={PANEL_DISPLAY_DEFAULT_BRIGHTNESS,2};
+static panel_display_settings_t saved={PANEL_DISPLAY_DEFAULT_BRIGHTNESS,PANEL_DISPLAY_DEFAULT_TIMEOUT_INDEX};
 static panel_feedback_settings_t feedback={CONFIG_PANEL_LED_BRIGHTNESS,PANEL_BEEP_HIGH};
 panel_feedback_settings_t panel_feedback_preferences(void){return feedback;}
 void panel_feedback_set_preferences(panel_feedback_settings_t settings){feedback=settings;}
@@ -14,7 +14,10 @@ unsigned panel_feedback_beep_ms(unsigned mode)
 }
 unsigned panel_feedback_beep_percent(unsigned mode)
 {
-    static const unsigned level[]={0,25,60,100};
+    /* Fraction of half-period, not full-scale PWM. The fundamental of
+     * a rectangular pulse scales as sin(pi*duty), so the old 30% and
+     * 50% duties produced very similar mid/high tones. */
+    static const unsigned level[]={0,6,20,100};
     return mode<PANEL_BEEP_COUNT?level[mode]:100;
 }
 panel_display_settings_t panel_display_preferences(void){return saved;}

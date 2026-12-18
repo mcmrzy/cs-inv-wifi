@@ -12,14 +12,28 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include "panel_energy.h"
+#include "panel_bus.h"
+#include "panel_preferences.h"
+#ifdef PANEL_USB_UNIFIED_RELEASE
+#include "panel_ha_udp.h"
+#endif
+#include "full_ui_bridge.h"
+#include "panel_health.h"
 #include "config.h"
 #include "app_network.h"
 #include "panel_wifi.h"
 #include "panel_weather.h"
+#include "panel_servers.h"
+#include "panel_endpoint_migration.h"
 #include "panel_ble_aux.h"
+#include "panel_pairing.h"
 #include "nvs_storage.h"
 #include "factory_identity.h"
 #include "panel_usb_service.h"
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+#include "panel_usb_mode.h"
+#endif
 #include "wifi_sta.h"
 #include "esp_wifi.h"
 #include "arm_poll.h"
@@ -188,6 +202,27 @@ typedef enum {
 static sys_state_t s_state = STATE_INIT;
 static uint32_t s_state_enter_ms;
 static uint32_t s_last_flush_ms;
+/* Seed before LCD startup, then refresh on the main task. The display never
+ * waits on flash-backed Wi-Fi profiles or a synchronous driver query. */
+static atomic_bool s_wifi_configured;
+static atomic_int s_cached_rssi;
+static atomic_uint s_rssi_sample_ms;
+
+bool panel_wifi_configured(void){return atomic_load(&s_wifi_configured);}
+int panel_wifi_cached_rssi(uint32_t now)
+{
+    return now-atomic_load(&s_rssi_sample_ms)<3000U?atomic_load(&s_cached_rssi):0;
+}
+static void panel_network_sample(uint32_t now,bool connected)
+{
+    static bool sampled,was_connected;
+    if(sampled && connected==was_connected && now-atomic_load(&s_rssi_sample_ms)<1000U)return;
+    sampled=true;was_connected=connected;
+    atomic_store(&s_wifi_configured,storage_has_wifi_config() || WIFI_DEFAULT_SSID[0]);
+    atomic_store(&s_cached_rssi,connected?wifi_sta_get_rssi():0);
+    atomic_store(&s_rssi_sample_ms,now);
+}
+
 static TaskHandle_t s_main_loop_handle;
 static TaskHandle_t s_startup_owner;
 static atomic_bool s_startup_health_done;
@@ -207,10 +242,11 @@ static void indicators_tick(void)
 {
     static bool cloud_seen,cloud_was_online,weather_held_cloud;
     static int64_t weather_recovery_until_ms;
-    const bool configured=storage_has_wifi_config() || WIFI_DEFAULT_SSID[0];
     const bool wifi=wifi_sta_is_connected(),cloud=mqtt_is_connected();
     if(cloud)cloud_seen=true;
     const int64_t now_ms=esp_timer_get_time()/1000;
+    panel_network_sample((uint32_t)now_ms,wifi);
+    const bool configured=panel_wifi_configured();
     const bool weather_pause=panel_weather_network_busy() && mqtt_is_paused_for_local();
     if(!wifi || cloud){
         weather_held_cloud=false;
@@ -230,6 +266,19 @@ static void indicators_tick(void)
         .local_warning=full_alarm_needs_attention(),
         .wifi=wifi,.cloud=cloud,.ble=ble_prov_is_connected(),.provisioning=provisioning,
         .reconnecting=configured && (!wifi || (cloud_seen && !cloud && !weather_recovering))};
+    static unsigned net_fault;
+    const unsigned next_fault=network.reconnecting?(wifi?2U:1U):0U;
+    if(next_fault!=net_fault){
+        const unsigned caps=MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        ESP_LOGW(TAG,"NET_LINK state=%s wifi=%u mqtt=%u wifi_reason=%u weather=%u heap=%u largest=%u min=%u",
+                 next_fault==1?"wifi_offline":next_fault==2?"mqtt_offline":"no_red_alarm",
+                 (unsigned)wifi,(unsigned)cloud,(unsigned)wifi_sta_get_last_disconnect_reason(),
+                 (unsigned)panel_weather_network_busy(),
+                 (unsigned)heap_caps_get_free_size(caps),
+                 (unsigned)heap_caps_get_largest_free_block(caps),
+                 (unsigned)heap_caps_get_minimum_free_size(caps));
+        net_fault=next_fault;
+    }
     full_indicators_tick(&network);
 }
 
@@ -242,9 +291,14 @@ static uint32_t now_ms(void)
  * keeps the development fallback; Factory/Production never invent an SN. */
 static void ensure_sn(void)
 {
-    if(factory_identity_admin_sn(g_device_sn,sizeof(g_device_sn)))return;
-    factory_record_t identity;
-    if(factory_identity_read(&identity)==FACTORY_OK){snprintf(g_device_sn,sizeof(g_device_sn),"%s",identity.sn);return;}
+    factory_panel_identity_t identity;
+    factory_result_t result=factory_identity_panel_read(&identity,true);
+    if(result==FACTORY_OK){snprintf(g_device_sn,sizeof(g_device_sn),"%s",identity.sn);return;}
+    if(result!=FACTORY_UNPROVISIONED){
+        g_device_sn[0]=0;
+        ESP_LOGE(TAG,"Stored identity unavailable: %s",factory_result_name(result));
+        return;
+    }
 #if CONFIG_DIRECT_IDENTITY_PRODUCTION
     g_device_sn[0]=0;
     ESP_LOGW(TAG,"FACTORY_REQUIRED: provision identity before network enrollment");
@@ -346,9 +400,14 @@ const panel_wifi_ap_t *panel_wifi_ap(unsigned index)
     return index<s_panel_wifi_count?&s_panel_wifi_aps[index]:NULL;
 }
 
+static bool panel_wifi_available(void)
+{
+    bool upgrading,busy;
+    return ota_service_try_get_panel_status(NULL,&upgrading,&busy) && !upgrading && !busy;
+}
 bool panel_wifi_connect(const char *ssid,const char *pass)
 {
-    return !ota_service_is_busy() && provision_start(ssid,pass,true);
+    return panel_wifi_available() && provision_start(ssid,pass,true);
 }
 
 static void panel_scan_task(void *arg)
@@ -390,7 +449,7 @@ static void panel_scan_task(void *arg)
 bool panel_wifi_scan(void)
 {
     bool busy=false;
-    if(ota_service_is_busy() || !atomic_compare_exchange_strong(&s_prov_busy,&busy,true))return false;
+    if(!panel_wifi_available() || !atomic_compare_exchange_strong(&s_prov_busy,&busy,true))return false;
     atomic_store(&s_panel_wifi_status,PANEL_WIFI_SCANNING);
     if(xTaskCreate(panel_scan_task,"scan_wifi",4096,NULL,5,NULL)==pdPASS)return true;
     atomic_store(&s_panel_wifi_status,PANEL_WIFI_SCAN_FAILED);
@@ -441,7 +500,12 @@ static void main_loop_task(void *arg)
     esp_task_wdt_add(xTaskGetCurrentTaskHandle());
 
     for (;;) {
-        if(s_radios_started)panel_weather_process(atomic_load(&s_prov_busy));
+        ble_prov_poll();
+        /* Keep processing in-flight jobs, but defer new background network
+         * work briefly between a factory inspection and its settings write. */
+        bool reserved=atomic_load(&s_prov_busy) || panel_usb_service_recent();
+        panel_endpoint_migration_tick(reserved);
+        if(s_radios_started)panel_weather_process(reserved);
         startup_deferred_tick();
         direct_panel_diagnostic_tick();
         /* Device identity is fixed locally in this build. */
@@ -495,7 +559,20 @@ static void main_loop_task(void *arg)
 
         /* 周期任务 (ARM 轮询始终运行, 与 MQTT 状态无关) */
         arm_poll_tick();
+#ifdef PANEL_USB_UNIFIED_RELEASE
+        panel_ha_tick(now_ms(),s_radios_started && wifi_sta_is_connected() &&
+                      !ota_service_is_busy() && !panel_bus_usb_upgrading());
+#endif
         full_alarm_tick();
+        if(!ota_service_is_busy()){
+            bool enabled;
+            if(panel_bus_take_sleep_change(&enabled)){
+                panel_preferences_t prefs={.blank=enabled};
+                if(panel_preferences_update(&prefs,PANEL_PREF_BLANK))full_ui_reload_local_preferences();
+                else ESP_LOGW(TAG,"Panel sleep sync save failed");
+            }
+            panel_energy_poll();panel_history_tick();
+        }
         indicators_tick();
         cmd_handler_tick();
         panel_ble_tick();
@@ -521,8 +598,7 @@ static void main_loop_task(void *arg)
         if (s_state == STATE_MQTT_CONNECTING || s_state == STATE_RUNNING) {
             mqtt_connect();
         }
-        if (s_state == STATE_RUNNING &&
-            now_ms() - s_last_flush_ms > 10000) {
+        if (s_state == STATE_RUNNING && full_ui_cache_flush_due(now_ms(),s_last_flush_ms)) {
             s_last_flush_ms = now_ms();
             mqtt_flush_offline_cache();
         }
@@ -548,7 +624,7 @@ static int ble_exec_read_param(const char *param_id, double *out)
 
 static bool start_ble_services(void)
 {
-    ESP_LOGW(TAG, "BLE start memory: free=%u largest=%u",
+    ESP_LOGI(TAG, "BLE start memory: free=%u largest=%u",
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     if (!ble_ct_start(g_device_sn, FIRMWARE_VERSION)) {
@@ -601,7 +677,7 @@ static void startup_deferred_tick(void)
     if(!s_radios_started){
         if((int32_t)(now-s_next_wifi_start_ms)<0)return;
         const unsigned caps=MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-        ESP_LOGW(TAG,"WiFi coexist init: free=%u largest=%u min=%u",
+        ESP_LOGI(TAG,"WiFi coexist init: free=%u largest=%u min=%u",
                  (unsigned)heap_caps_get_free_size(caps),
                  (unsigned)heap_caps_get_largest_free_block(caps),
                  (unsigned)heap_caps_get_minimum_free_size(caps));
@@ -613,12 +689,17 @@ static void startup_deferred_tick(void)
         sntp_sync_init();
         s_radios_started=true;
     }
+    static uint32_t last_wifi_recovery_ms;
+    if(now-last_wifi_recovery_ms>=5000U){
+        last_wifi_recovery_ms=now;
+        wifi_sta_poll_recovery();
+    }
     mqtt_set_connect_allowed(!weather_busy);
     static bool reported;
     bool coexisting=mqtt_is_connected() && ble_prov_is_ready();
     if(coexisting && !reported){
         const unsigned caps=MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
-        ESP_LOGW(TAG,"WiFi/MQTT + BLE ready: free=%u largest=%u min=%u",
+        ESP_LOGI(TAG,"WiFi/MQTT + BLE ready: free=%u largest=%u min=%u",
                  (unsigned)heap_caps_get_free_size(caps),
                  (unsigned)heap_caps_get_largest_free_block(caps),
                  (unsigned)heap_caps_get_minimum_free_size(caps));
@@ -629,10 +710,10 @@ static void startup_deferred_tick(void)
 static bool wait_for_first_ui_frame(void)
 {
     const uint32_t started=now_ms();
-    ESP_LOGW(TAG,"LCD_NETWORK_GATE waiting max_ms=%u; WiFi/BLE not started",LCD_FIRST_UI_WAIT_MS);
+    ESP_LOGI(TAG,"LCD_NETWORK_GATE waiting max_ms=%u; WiFi/BLE not started",LCD_FIRST_UI_WAIT_MS);
     for(;;){
         if(direct_panel_software_healthy()){
-            ESP_LOGW(TAG,"LCD_NETWORK_GATE ready wait_ms=%lu; starting network",
+            ESP_LOGI(TAG,"LCD_NETWORK_GATE ready wait_ms=%lu; starting network",
                      (unsigned long)(now_ms()-started));
             return true;
         }
@@ -645,6 +726,16 @@ static bool wait_for_first_ui_frame(void)
         direct_panel_diagnostic_tick();
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+}
+
+static bool panel_ble_device_pin(uint32_t *value)
+{
+    char pin[7];
+    if(!panel_pairing_pin(g_device_sn,pin))return false;
+    uint32_t number=0;
+    for(size_t i=0;i<6;i++)number=number*10U+(unsigned)(pin[i]-'0');
+    *value=number;
+    return true;
 }
 
 void app_main(void)
@@ -718,13 +809,28 @@ void app_main(void)
     /* GPIO9 is sampled by the ROM before the LED driver takes ownership. */
     (void)full_indicators_init(CONFIG_PANEL_LED_GPIO);
     arm_poll_init();
+    /* Initialize the write interlock before either USB implementation can
+     * receive a command, including on a panel with no network credentials. */
+    if (!ota_service_init()) {
+        ESP_LOGE(TAG, "OTA service init failed; OTA disabled");
+    }
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+    panel_usb_mode_start();
+#endif
     (void)full_alarm_init();
+    panel_history_init();
+    ble_prov_enable_system_pairing(panel_ble_device_pin);
     atomic_store(&s_boot_stage, BOOT_LCD);
     if(!cloud_binding_start())ESP_LOGW(TAG,"Cloud binding state unavailable: configure server public key; local operation continues");
+    panel_servers_init();
+    panel_endpoint_migration_init();
     panel_weather_init();
+    panel_network_sample(now_ms(),false);
     direct_panel_init();
     atomic_store(&s_boot_stage, BOOT_NETWORK);
+#ifndef PANEL_BMS_GATEWAY_ENABLED
     if(!panel_usb_service_start())ESP_LOGE(TAG,"Panel USB service failed");
+#endif
     printf("[DEVICE] CS-MB-PANEL firmware=%s sn=%s reset=%d\n",FIRMWARE_VERSION,g_device_sn,(int)esp_reset_reason());
     if(esp_reset_reason()==ESP_RST_BROWNOUT)ESP_LOGW(TAG,"Previous reset: BROWNOUT; check controller 3.3V supply");
 #if CONFIG_DIRECT_IDENTITY_PRODUCTION
@@ -734,9 +840,6 @@ void app_main(void)
     cmd_handler_init();
     if (!mqtt_init(cmd_handler_on_mqtt_message)) {
         ESP_LOGE(TAG, "MQTT init failed (SN/Key missing)");
-    }
-    if (!ota_service_init()) {
-        ESP_LOGE(TAG, "OTA service init failed; OTA disabled");
     }
     mqtt_ota_init();
 

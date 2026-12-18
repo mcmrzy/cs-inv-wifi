@@ -30,6 +30,115 @@ def function(source, name):
 
 
 class BleMemoryLifecycleTests(unittest.TestCase):
+    def test_panel_pin_popup_preserves_navigation_and_handles_cancel(self):
+        panel = (ROOT.parent / "esp32_modbus_panel/full/full_panel_runtime.inc").read_text(encoding="utf-8")
+        self.compile_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+enum { PANEL_VISIBLE, PANEL_REPAINT, DIRECT_KEY_BACK=1 };
+static bool pairing, upgrading, shown;
+static unsigned cancels, refreshes, wakes, keys;
+static uint8_t next_key;
+static unsigned s_preview_style=2,s_reveal=PANEL_REPAINT;
+static bool ble_prov_pairing_pin(uint32_t *pin){*pin=42;return pairing;}
+static bool panel_ota_active(void){return upgrading;}
+static void ble_prov_cancel_pairing(void){pairing=false;cancels++;}
+static bool direct_keys_get_event_with_press(uint8_t *key,uint32_t *sampled,bool *press){
+    if(!keys)return false;
+    keys--;*key=next_key;*sampled=10;*press=true;return true;
+}
+static bool panel_key_current(uint32_t sampled){return sampled==10;}
+static void panel_lvgl_pairing_popup(bool visible,uint32_t pin,bool light,bool chinese){
+    shown=visible;assert(!light && chinese);if(visible)assert(pin==42);
+}
+static void panel_idle_tick(bool blocked){assert(blocked);wakes++;}
+static uint32_t now_ms(void){return 10;}
+static void panel_lvgl_refresh(uint32_t now,bool redraw){assert(now==10 && redraw==(s_reveal!=PANEL_VISIBLE));refreshes++;}
+static bool panel_finish_reveal(void){s_reveal=PANEL_VISIBLE;return true;}
+POPUP
+int main(void){
+    assert(!panel_ble_pairing_popup() && !shown && !refreshes);
+    pairing=true;
+    assert(panel_ble_pairing_popup() && shown && refreshes==1 && wakes==1 && s_reveal==PANEL_VISIBLE);
+    keys=1;next_key=2;
+    assert(panel_ble_pairing_popup() && shown && !keys && !cancels);
+    keys=1;next_key=DIRECT_KEY_BACK;
+    assert(!panel_ble_pairing_popup() && !shown && cancels==1 && !keys);
+    pairing=upgrading=true;
+    assert(!panel_ble_pairing_popup() && !shown && cancels==2);
+    pairing=true;upgrading=false;
+    assert(panel_ble_pairing_popup() && shown);
+    pairing=false;
+    assert(!panel_ble_pairing_popup() && !shown && cancels==2);
+    puts("PASS: pairing popup wakes the panel, consumes keys and closes on cancel, OTA or completion");
+}
+'''.replace("POPUP", function(panel, "panel_ble_pairing_popup")))
+
+    def test_system_pairing_window_and_encrypted_bond(self):
+        source = (ROOT / "components/ble_prov/ble_prov.c").read_text(encoding="utf-8")
+        pairing = source[source.index("void ble_prov_enable_system_pairing("):
+                         source.index("void ble_prov_notify_status(")]
+        self.compile_run(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+typedef uint32_t TickType_t;
+#define BLE_ATT_ERR_INSUFFICIENT_AUTHEN 5
+#define BLE_ATT_ERR_INSUFFICIENT_AUTHOR 8
+#define pdMS_TO_TICKS(ms) (ms)
+#define portENTER_CRITICAL(lock) ((void)(lock))
+#define portEXIT_CRITICAL(lock) ((void)(lock))
+static bool s_system_pairing, s_pairing_open, ready=true, suspended,pin_ready=true;
+static bool (*s_device_pin)(uint32_t *pin);
+static uint32_t s_pairing_started, s_pairing_pin, tick=UINT32_MAX-100;
+static unsigned s_pairing_lock, initiated;
+struct ble_gap_conn_desc {
+    struct { bool encrypted, authenticated, bonded; unsigned key_size; } sec_state;
+};
+static struct ble_gap_conn_desc link;
+static TickType_t xTaskGetTickCount(void) { return tick; }
+static bool device_pin(uint32_t *pin) { *pin=42; return pin_ready; }
+static bool ble_prov_is_ready(void) { return ready; }
+static bool ble_prov_is_suspended(void) { return suspended; }
+static int ble_gap_conn_find(uint16_t id, struct ble_gap_conn_desc *out)
+{ if(id!=7) return 1; *out=link; return 0; }
+static int ble_gap_security_initiate(uint16_t id) { assert(id==7); initiated++; return 0; }
+PAIRING
+int main(void)
+{
+    assert(!ble_prov_open_pairing() && ble_prov_require_authorized(7)==0);
+    ble_prov_enable_system_pairing(device_pin);
+    assert(ble_prov_require_authorized(7)==BLE_ATT_ERR_INSUFFICIENT_AUTHEN && initiated==1);
+    assert(!ble_prov_pairing_pin(NULL));
+    assert(ble_prov_require_authorized(8)==BLE_ATT_ERR_INSUFFICIENT_AUTHEN);
+    ready=false; assert(!ble_prov_open_pairing()); ready=true;
+    suspended=true; assert(!ble_prov_open_pairing()); suspended=false;
+    pin_ready=false; assert(!ble_prov_open_pairing()); pin_ready=true;
+    assert(ble_prov_open_pairing());
+    uint32_t pin=0;
+    assert(ble_prov_pairing_pin(&pin) && pin==42);
+    tick+=89999;
+    assert(ble_prov_pairing_pin(NULL));
+    assert(ble_prov_require_authorized(7)==BLE_ATT_ERR_INSUFFICIENT_AUTHEN && initiated==2);
+    tick++;
+    assert(!ble_prov_pairing_pin(NULL));
+    link.sec_state.bonded=true;
+    assert(ble_prov_require_authorized(7)==BLE_ATT_ERR_INSUFFICIENT_AUTHEN && initiated==3);
+    link.sec_state.encrypted=true;
+    link.sec_state.key_size=16;
+    assert(!ble_prov_link_authorized(7));
+    link.sec_state.authenticated=true;
+    assert(ble_prov_link_authorized(7) && ble_prov_require_authorized(7)==0 && initiated==3);
+    assert(ble_prov_open_pairing()); ble_prov_close_pairing();
+    assert(!ble_prov_pairing_pin(NULL));
+    puts("PASS system PIN window, wrap, bond re-encryption and authenticated access");
+}
+'''.replace("PAIRING", pairing))
+
     def compile_run(self, source):
         with tempfile.TemporaryDirectory(prefix="ble_lifecycle_", dir=ROOT / "tmp") as folder:
             path = Path(folder)
@@ -38,7 +147,7 @@ class BleMemoryLifecycleTests(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = str(Path(GCC).parent) + os.pathsep + env.get("PATH", "")
             env["TMP"] = env["TEMP"] = folder
-            subprocess.run([GCC, "-std=c11", "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(exe)],
+            subprocess.run([GCC, "-save-temps=obj", "-std=c11", "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(exe)],
                            check=True, timeout=30, env=env)
             result = subprocess.run([str(exe)], text=True, capture_output=True, timeout=10, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -73,6 +182,9 @@ class BleMemoryLifecycleTests(unittest.TestCase):
         if have_suspended:
             functions += "\n" + function(source, "ble_prov_is_suspended")
         declarations = source[source.index("static BleProvState"):source.index("/* 服务 UUID")]
+        declarations = "\n".join(line for line in declarations.splitlines()
+                                 if "static " not in line or
+                                 (" s_pairing_" not in line and "(*s_device_pin)" not in line))
         self.assertNotIn("esp_bt_controller_mem_release", functions)
         self.assertNotIn("esp_bt_mem_release", functions)
         harness = r'''
@@ -127,6 +239,7 @@ static void process_host_queue(void);
 #define BLE_HS_EALREADY 2
 #define BLE_ERR_REM_USER_CONN_TERM 22
 #define BLE_SM_IO_CAP_NO_IO 0
+#define BLE_SM_IO_CAP_DISP_ONLY 1
 #define BLE_SM_PAIR_KEY_DIST_ENC 1
 #define BLE_SM_PAIR_KEY_DIST_ID 2
 #define pdTRUE 1
@@ -188,7 +301,9 @@ static int nimble_port_deinit(void) { assert(stack_live && !host_live && locked=
 static void nimble_host_reset(int reason);
 static void nimble_host_sync(void);
 static void nimble_host_task(void *p) { (void)p; }
-static struct { void (*reset_cb)(int); void (*sync_cb)(void); int sm_io_cap,sm_bonding,sm_mitm,sm_sc,sm_our_key_dist,sm_their_key_dist; } ble_hs_cfg;
+static bool s_system_pairing;
+static bool ble_prov_link_authorized(uint16_t conn) { (void)conn; return true; }
+static struct { void (*reset_cb)(int); void (*sync_cb)(void); int sm_io_cap,sm_bonding,sm_mitm,sm_sc,sm_sc_only,sm_our_key_dist,sm_their_key_dist; } ble_hs_cfg;
 static void nimble_port_freertos_init(void (*task)(void *)) { (void)task; assert(stack_live); host_live=!task_error; }
 static int xTaskCreate(void (*task)(void *), const char *name, unsigned stack,
         void *arg, unsigned priority, TaskHandle_t *handle) {
@@ -687,6 +802,135 @@ int main(void) {
 '''.replace("RESET", reset).replace("REGISTER", register)
         self.compile_run(harness)
 
+    def test_repeat_pairing_retries_only_after_removing_the_old_bond(self):
+        prov = (ROOT / "components/ble_prov/ble_prov.c").read_text(encoding="utf-8")
+        ct = (ROOT / "components/ble_ct/ble_ct.c").read_text(encoding="utf-8")
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <string.h>
+enum { BLE_GAP_EVENT_CONNECT, BLE_GAP_EVENT_ENC_CHANGE, BLE_GAP_EVENT_DISCONNECT,
+       BLE_GAP_EVENT_PASSKEY_ACTION,
+       BLE_GAP_EVENT_SUBSCRIBE, BLE_GAP_EVENT_MTU, BLE_GAP_EVENT_REPEAT_PAIRING };
+enum { BLE_HS_CONN_HANDLE_NONE=65535, BLE_GAP_REPEAT_PAIRING_RETRY=1,
+       BLE_GAP_REPEAT_PAIRING_IGNORE=2, BLE_PROV_RUNNING=1 };
+enum { BLE_SM_IOACT_DISP, BLE_ERR_REM_USER_CONN_TERM };
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+struct ble_gap_event {
+    int type;
+    struct { int status; uint16_t conn_handle; } connect, enc_change;
+    struct { uint16_t conn_handle; bool new_sc,new_authenticated,new_bonding; uint8_t new_key_size; } repeat_pairing;
+    struct { int reason; struct { uint16_t conn_handle; } conn; } disconnect;
+    struct { uint16_t attr_handle; bool cur_notify; } subscribe;
+    struct { unsigned value; } mtu;
+    struct { struct { int action; } params; uint16_t conn_handle; } passkey;
+};
+struct ble_sm_io { int action; uint32_t passkey; };
+static bool s_system_pairing, pairing_open;
+static unsigned injected, terminated;
+static bool ble_prov_system_pairing_enabled(void) { return s_system_pairing; }
+static bool ble_prov_open_pairing(void) { pairing_open=true;return true; }
+static bool ble_prov_pairing_pin(uint32_t *pin) { if(pin && pairing_open)*pin=42;return pairing_open; }
+static void ble_prov_close_pairing(void) { pairing_open=false; }
+static bool ble_prov_link_authorized(uint16_t conn) { (void)conn; return false; }
+static int ble_sm_inject_io(uint16_t conn, struct ble_sm_io *input) { assert(conn==7 && input->passkey==42);injected++;return 0; }
+static void ble_gap_terminate(uint16_t conn, unsigned err) { (void)conn; (void)err; terminated++; }
+struct ble_gap_conn_desc { int peer_id_addr; };
+static int lookup_error, delete_error, deletes;
+static bool bonded=true;
+static int ble_gap_conn_find(uint16_t handle, struct ble_gap_conn_desc *desc) {
+    assert(handle==7);
+    desc->peer_id_addr=23;
+    return lookup_error;
+}
+static int ble_store_util_delete_peer(const int *peer) {
+    assert(*peer==23);
+    deletes++;
+    if(!delete_error) bonded=false;
+    return delete_error;
+}
+static uint16_t s_conn_handle=BLE_HS_CONN_HANDLE_NONE, s_telemetry_handle, s_result_handle;
+static char s_session_id[33], s_pending_ssid[33], s_pending_password[65], s_status_cache[16];
+static bool s_framing_enabled, s_telemetry_subscribed, s_result_subscribed, s_ssid_written;
+static atomic_bool s_advertising_enabled, s_ota_suspended;
+static atomic_bool s_readvertise_pending;
+static unsigned advertisements;
+static bool host_usable=true, advertising, gate_held;
+static bool ble_prov_host_acquire(void) { assert(!gate_held);return gate_held=host_usable && !s_ota_suspended; }
+static void ble_prov_host_release(void) { assert(gate_held);gate_held=false; }
+static bool ble_prov_is_connected(void) { return s_conn_handle!=BLE_HS_CONN_HANDLE_NONE; }
+static bool ble_gap_adv_active(void) { return advertising; }
+static void (*s_conn_cb)(uint16_t);
+static int (*s_gap_forward_cb)(struct ble_gap_event *,void *);
+static void new_session_id(void) {}
+static void ble_ct_cmd_reset_connection(void) {}
+static void ble_ct_telemetry_reset_connection(void) {}
+static void start_advertising(void) { assert(gate_held);advertisements++;advertising=true; }
+static void strlcpy(char *dst,const char *src,size_t size) {
+    assert(strlen(src)<size);
+    strcpy(dst,src);
+}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+CALLBACKS
+#pragma GCC diagnostic pop
+int main(void) {
+    struct ble_gap_event pairing={.type=BLE_GAP_EVENT_REPEAT_PAIRING,
+                                  .repeat_pairing={.conn_handle=7}};
+    s_gap_forward_cb=ble_ct_on_gap_event;
+    delete_error=1;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_IGNORE);
+    assert(bonded && deletes==1);
+    delete_error=0;
+    lookup_error=1;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_IGNORE);
+    assert(bonded && deletes==1);
+    lookup_error=0;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_RETRY);
+    assert(!bonded && deletes==2);
+    s_system_pairing=true;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_IGNORE && deletes==2);
+    pairing.repeat_pairing.new_sc=pairing.repeat_pairing.new_authenticated=pairing.repeat_pairing.new_bonding=true;
+    pairing.repeat_pairing.new_key_size=16;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_RETRY && deletes==3);
+    struct ble_gap_event passkey={.type=BLE_GAP_EVENT_PASSKEY_ACTION,.passkey={.params={.action=BLE_SM_IOACT_DISP},.conn_handle=7}};
+    assert(!pairing_open);
+    assert(gap_event_cb(&passkey,0)==0 && pairing_open && injected==1 && terminated==0);
+    struct ble_gap_event enc_failure={.type=BLE_GAP_EVENT_ENC_CHANGE,.enc_change={.status=1,.conn_handle=7}};
+    assert(gap_event_cb(&enc_failure,0)==0 && !pairing_open);
+    s_gap_forward_cb=0;
+    assert(gap_event_cb(&pairing,0)==BLE_GAP_REPEAT_PAIRING_IGNORE);
+    struct ble_gap_event disconnect={.type=BLE_GAP_EVENT_DISCONNECT,
+                                     .disconnect={.conn={.conn_handle=7}}};
+    s_conn_handle=7;
+    s_advertising_enabled=true;
+    assert(gap_event_cb(&disconnect,0)==0);
+    assert(s_conn_handle==BLE_HS_CONN_HANDLE_NONE && advertisements==0);
+    host_usable=false;
+    ble_prov_poll();assert(!advertisements && s_readvertise_pending);
+    host_usable=true;
+    ble_prov_poll();assert(advertisements==1 && !s_readvertise_pending);
+    ble_prov_poll();assert(advertisements==1);
+    gap_event_cb(&disconnect,0);ble_prov_poll();assert(advertisements==1);
+    advertising=false;
+    s_advertising_enabled=false;
+    gap_event_cb(&disconnect,0);ble_prov_poll();assert(advertisements==1);
+    s_advertising_enabled=true;
+    struct ble_gap_event failed={.type=BLE_GAP_EVENT_CONNECT,.connect={.status=1}};
+    gap_event_cb(&failed,0);assert(advertisements==1);
+    s_ota_suspended=true;
+    ble_prov_poll();assert(advertisements==1 && s_readvertise_pending);
+    s_ota_suspended=false;
+    ble_prov_poll();assert(advertisements==2);
+}
+'''.replace("CALLBACKS", "\n".join((function(ct, "ble_ct_on_gap_event"),
+                                    function(prov, "gap_event_cb"), function(prov, "ble_prov_poll"))))
+        self.compile_run(harness)
+
     def test_background_notifications_hold_gate_and_skip_closed_host(self):
         telemetry = (ROOT / "components/ble_ct/ble_ct_telemetry.c").read_text(encoding="utf-8")
         command = (ROOT / "components/ble_ct/ble_ct_cmd.c").read_text(encoding="utf-8")
@@ -720,6 +964,7 @@ static bool gate_open,held,subscribed=true;
 static unsigned allocated,notified,acquired,released;
 static uint16_t connection=7;
 static uint16_t s_conn=7;
+static bool ble_prov_link_authorized(uint16_t conn) { (void)conn; return true; }
 static char s_status[]="{}";
 static bool ble_prov_host_acquire(void) { if(!gate_open)return false; assert(!held); held=true; acquired++; return true; }
 static void ble_prov_host_release(void) { assert(held); held=false; released++; }

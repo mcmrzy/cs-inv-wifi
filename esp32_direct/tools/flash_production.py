@@ -10,6 +10,16 @@ import flash_identify
 SEGMENTS=((0,'bootloader.bin'),(0x8000,'partition-table.bin'),(0x20000,'app.bin'))
 DEFAULT_BAUD=2000000
 BAUD_RATES=(115200,460800,921600,1000000,2000000)
+FLASH_SIZE=0x400000
+FLASH_STAGES={
+ 'connecting':'连接芯片并核对 MAC', 'backup':'读取整片 Flash 备份',
+ 'erase_region':'迁移分区并擦除旧缓存区', 'write':'写入固件',
+ 'verify':'校验固件写入内容', 'preservation':'复核原有设置与身份区',
+ 'restarting':'重启面板',
+}
+
+def flash_progress(stage,done=0,total=0):
+ return {'stage':stage,'message':FLASH_STAGES[stage],'bytes_done':done,'bytes_total':total}
 
 def esptool_arguments(port,*args,baud=DEFAULT_BAUD):
  if baud not in BAUD_RATES:raise ValueError('unsupported flashing baud rate')
@@ -22,13 +32,14 @@ def command(port,*args,baud=DEFAULT_BAUD):
 _DEFAULT_COMMAND=command
 
 @contextlib.contextmanager
-def flash_session(port,baud,expected_mac=None,tool_main=None):
+def flash_session(port,baud,expected_mac=None,tool_main=None,*,start_app=False,progress=None):
  """Keep one serial handle and stub alive across identity/backup/write/readback.
 
  esptool 4 supports main(argv, esp=connected_loader). --no-stub prevents
  re-upload, while no_reset_stub keeps the same stub and application stopped.
  """
  if baud not in BAUD_RATES:raise ValueError('unsupported flashing baud rate')
+ if progress:progress(flash_progress('connecting'))
  loader=flash_identify.open_rom(port)
  try:
   flash_identify.read_identity(loader,expected_mac,require_4mb=True)
@@ -37,17 +48,43 @@ def flash_session(port,baud,expected_mac=None,tool_main=None):
   if tool_main is None:
    import esptool
    tool_main=esptool.main
+  if progress:
+   original_read=loader.read_flash
+   def read_flash(offset,length,progress_fn=None):
+    if (offset,length)!=(0,FLASH_SIZE):return original_read(offset,length,progress_fn)
+    last=0
+    def on_read(done,total):
+     nonlocal last
+     if progress_fn:progress_fn(done,total)
+     if done>last and (done==total or done-last>=0x20000):
+      last=done
+      progress(flash_progress('backup',done,total))
+    return original_read(offset,length,on_read)
+   loader.read_flash=read_flash
   def run(selected,*args,baud=baud):
    if selected!=port:raise RuntimeError('serial port changed within flashing session')
+   if progress:
+    operation=args[0]
+    if operation=='read_flash':
+     is_backup=(int(args[1],0),int(args[2],0))==(0,FLASH_SIZE)
+     progress(flash_progress('backup',total=FLASH_SIZE) if is_backup else flash_progress('preservation'))
+    elif operation in ('write_flash','verify_flash','erase_region'):
+     progress(flash_progress(operation.removesuffix('_flash')))
    argv=esptool_arguments(port,'--before','no_reset_no_sync','--after','no_reset_stub','--no-stub',*args,baud=baud)
    tool_main(argv,esp=loader)
   yield run
+  if start_app:
+   if progress:progress(flash_progress('restarting'))
+   if loader.uses_usb_jtag_serial():loader.watchdog_reset()
+   else:loader.hard_reset()
  finally:loader._port.close()
 
-def flash_transport(port,baud,expected_mac,override):
+def flash_transport(port,baud,expected_mac,override,*,progress=None):
  # Preserve the existing no-hardware injection API. Every physical default
  # command, and every GUI job bound to an expected MAC, uses a guarded session.
- if expected_mac is not None or override is _DEFAULT_COMMAND:return flash_session(port,baud,expected_mac)
+ if expected_mac is not None or override is _DEFAULT_COMMAND:
+  options={'progress':progress} if progress else {}
+  return flash_session(port,baud,expected_mac,**options)
  return contextlib.nullcontext(override)
 
 def validate_manifest(manifest,model='CS-L10-6K2'):
@@ -79,31 +116,39 @@ def validate_release_metadata(manifest,images):
   raise RuntimeError('firmware profile differs from manifest')
  if 'model' in manifest and descriptor[8:].split(b'\0',1)[0]!=manifest['model'].encode('ascii'):
   raise RuntimeError('firmware model differs from manifest')
-def main():
+
+def load_release(release,model):
+ manifest=json.loads((release/'flash_manifest.json').read_text(encoding='utf-8'))
+ validate_manifest(manifest,model)
+ images={}
+ for _,name in SEGMENTS+((0x10000,'ota_data_initial.bin'),):
+  images[name]=(release/name).read_bytes()
+  if hashlib.sha256(images[name]).hexdigest()!=manifest['sha256'][name]:raise RuntimeError(f'hash mismatch {name}')
+ validate_release_images(images)
+ validate_release_metadata(manifest,images)
+ return manifest,images
+
+def stage_release(port,backup_dir,images):
+ # Each attempt gets a separate directory, including interrupted attempts.
+ stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+ backup=backup_dir/(port.replace('/','_').replace('\\','_')+'_'+stamp)
+ staged=backup/'firmware';staged.mkdir(parents=True,exist_ok=False)
+ for name,data in images.items():(staged/name).write_bytes(data)
+ return backup,staged
+
+def main(*,progress=None):
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--port');p.add_argument('--release',type=Path,required=True);p.add_argument('--backup-dir',type=Path,default=Path('factory_backups'));p.add_argument('--first-install',action='store_true');p.add_argument('--expected-mac');p.add_argument('--baud',type=int,choices=BAUD_RATES,default=DEFAULT_BAUD)
  p.add_argument('--model',choices=('CS-L10-6K2','CS-MB-PANEL'),default='CS-L10-6K2')
  p.add_argument('--check',action='store_true',help='validate the release without opening USB')
  args=p.parse_args()
  if not args.check and not args.port:p.error('--port is required when flashing')
- manifest=json.loads((args.release/'flash_manifest.json').read_text(encoding='utf-8'))
- validate_manifest(manifest,args.model)
- images={}
- for _,name in SEGMENTS+((0x10000,'ota_data_initial.bin'),):
-  path=args.release/name
-  images[name]=path.read_bytes()
-  if hashlib.sha256(images[name]).hexdigest()!=manifest['sha256'][name]:raise RuntimeError(f'hash mismatch {name}')
- validate_release_images(images)
- validate_release_metadata(manifest,images)
+ _,images=load_release(args.release,args.model)
  if args.check:
   print(f'Validated {args.model} release, hashes and flash layout.')
   return
- # Unique directory each run; backup never overwritten by an FF result from a retry.
- stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
- backup=args.backup_dir/(args.port+'_'+stamp);backup.mkdir(parents=True,exist_ok=False)
- staged=backup/'firmware';staged.mkdir()
- for name,data in images.items():(staged/name).write_bytes(data)
+ backup,staged=stage_release(args.port,args.backup_dir,images)
  print(f'Flash transfer baud: {args.baud}; full backup, write and readback use this rate.',flush=True)
- with flash_transport(args.port,args.baud,args.expected_mac,command) as run:
+ with flash_transport(args.port,args.baud,args.expected_mac,command,progress=progress) as run:
   flash_validated(args,images,backup,staged,run)
 
 def flash_validated(args,images,backup,staged,command):

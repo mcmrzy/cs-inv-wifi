@@ -1,4 +1,5 @@
 #include "status_led.h"
+#include <math.h>
 
 void panel_indicators_apply_network(const panel_led_network_t *net, panel_led_t out[PANEL_LED_COUNT])
 {
@@ -15,31 +16,43 @@ void panel_indicators_apply_network(const panel_led_network_t *net, panel_led_t 
     out[LED_NET] = led;
 }
 
-static uint8_t breathing_level(uint32_t now,uint8_t ceiling)
+static uint8_t breathing_level(uint32_t now, uint8_t ceiling)
 {
-    if(!ceiling)return 0;
-    unsigned phase=now%2000U;
-    unsigned ramp=phase<=1000U?phase:2000U-phase;
-    unsigned x=(ramp*256U+500U)/1000U;
-    /* Smoothstep gives zero slope at both ends, without a float or sine table.
-     * Keep one PWM count at the trough so breathing never becomes an off gap. */
-    unsigned eased=(x*x*(768U-2U*x)+32768U)>>16;
-    return (uint8_t)(1U+((ceiling-1U)*eased+128U)/256U);
+    enum { FADE_MS = 1000, PEAK_HOLD_MS = 500, CYCLE_MS = 2 * FADE_MS + PEAK_HOLD_MS };
+    if (ceiling <= 1) return ceiling;
+    const uint32_t phase = now % CYCLE_MS;
+    if (phase >= FADE_MS && phase <= FADE_MS + PEAK_HOLD_MS) return ceiling;
+
+    const uint32_t ramp = phase < FADE_MS ? phase : CYCLE_MS - phase;
+    const float x = (float)ramp / FADE_MS;
+    const float eased = x + x * x * (1.0f - x);
+    /* Ease into the peak and keep a nonzero slope at the trough. Apply
+     * gamma 2.0 from the visible floor, rounding up to leave it immediately. */
+    const float brightness = 1.0f + (sqrtf((float)ceiling) - 1.0f) * eased;
+    const unsigned duty = (unsigned)ceilf(brightness * brightness);
+    return (uint8_t)(duty > ceiling ? ceiling : duty);
 }
 
-void panel_indicators_grb(const panel_led_t in[4],uint32_t now,uint8_t brightness,uint8_t out[12])
+void panel_indicators_grb(const panel_led_t in[4], uint32_t now, uint8_t brightness, uint8_t out[12])
 {
-    if(!out)return;
-    for(unsigned i=0;i<4;i++){
-        out[i*3]=out[i*3+1]=out[i*3+2]=0;
-        if(!in)continue;
-        uint8_t level=in[i].pattern==LED_BREATHE?breathing_level(now,brightness):brightness;
+    /* Blue is the reference for balancing the panel's visible LED colors. */
+    static const uint8_t brightness_percent[] = {
+        [LED_OFF] = 0, [LED_GREEN] = 70, [LED_BLUE] = 100, [LED_YELLOW] = 80, [LED_RED] = 90,
+    };
+    if (!out) return;
+    for (unsigned i = 0; i < PANEL_LED_COUNT; ++i) {
+        uint8_t *pixel = &out[i * 3U];
+        pixel[0] = pixel[1] = pixel[2] = 0;
+        if (!in) continue;
+        const unsigned color = in[i].color;
+        if (color >= sizeof(brightness_percent)) continue;
+        const uint8_t ceiling = (uint8_t)((brightness * brightness_percent[color] + 50U) / 100U);
+        const uint8_t level = in[i].pattern == LED_BREATHE ? breathing_level(now, ceiling) : ceiling;
         /* WS2812 wire order G7..G0 R7..R0 B7..B0. */
-        if(in[i].color==LED_GREEN)out[i*3]=level;
-        /* Reduce green in yellow so the panel LEDs look warmer. */
-        if(in[i].color==LED_YELLOW)out[i*3]=(uint8_t)((level+1U)/2U);
-        if(in[i].color==LED_RED || in[i].color==LED_YELLOW)out[i*3+1]=level;
-        if(in[i].color==LED_BLUE)out[i*3+2]=level;
+        if (color == LED_GREEN) pixel[0] = level;
+        if (color == LED_YELLOW) pixel[0] = (uint8_t)((level + 1U) / 2U);
+        if (color == LED_RED || color == LED_YELLOW) pixel[1] = level;
+        if (color == LED_BLUE) pixel[2] = level;
     }
 }
 size_t panel_indicators_encode(const uint8_t grb[12],panel_led_pulse_t *out,size_t capacity)

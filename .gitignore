@@ -47,6 +47,11 @@ tools/qr_out/*.jpg
 *.tmp
 *.bak
 *.orig
+/.codex_tmp/
+/.release-work/
+/.remote-control-p0/
+/out/
+/esp32_direct/deploy/factory-web/.env
 
 # Certificates (keep the template, ignore generated)
 # src/mqtt_ca_cert.h is included in git

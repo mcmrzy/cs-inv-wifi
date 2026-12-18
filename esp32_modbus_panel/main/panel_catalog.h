@@ -43,8 +43,19 @@ static inline bool panel_power_changes_output(uint16_t reg,uint16_t value)
 }
 /* Diagnostic candidate only. Conflicting or unrecognised encodings are unknown. */
 panel_profile_t panel_detect_profile(uint16_t id38, uint16_t id39);
+uint8_t panel_lcd_12ku_kw(const panel_snapshot_t *s,uint16_t id38,uint16_t id39);
 bool panel_observe_identity(panel_snapshot_t *s,uint16_t id38,uint16_t id39,uint32_t now);
 bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t value);
+uint16_t panel_battery_restore_charge_voltage(const panel_snapshot_t *, uint16_t address,
+    uint16_t charge_decivolt, uint16_t discharge_decivolt, uint16_t ceiling, uint16_t applied);
+uint16_t panel_battery_auto_charge_voltage(const panel_snapshot_t *, uint16_t address,
+                                           uint16_t charge_decivolt, uint16_t discharge_decivolt);
+bool panel_battery_auto_custom_mode(const panel_snapshot_t *);
+uint16_t panel_battery_restore_charge_limit(const panel_snapshot_t *, uint16_t charge_deciamp,
+                                            uint16_t charge_decivolt, uint16_t discharge_decivolt,
+                                            uint16_t ceiling, uint16_t applied);
+uint16_t panel_battery_auto_charge_limit(const panel_snapshot_t *, uint16_t charge_deciamp,
+                                        uint16_t charge_decivolt, uint16_t discharge_decivolt);
 uint16_t panel_battery_suggestion(const panel_snapshot_t *s, uint16_t address,
                                  uint16_t charge_deciamp, uint16_t charge_decivolt,
                                  uint16_t discharge_decivolt);

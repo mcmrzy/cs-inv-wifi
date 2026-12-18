@@ -13,6 +13,10 @@
 此页仅读取，不发送升级命令|Read only; no update is sent
 历史数据，不能作为当前告警|Historical data; alarms may differ
 确认保存本机配置  返回编辑|ENTER save  BACK edit
+确认编辑接线  左右切换诊断|ENTER wiring  L/R diagnostics
+直连 / 软件反相|Direct / UART inverted
+硬件反相|Hardware inverter
+接线|Wiring
 确认菜单  右键参数  *为旧值|ENTER menu  RIGHT data  * stale
 确认机型设置  返回参数列表|ENTER model setup  BACK list
 确认或返回关闭  方向键继续|ENTER/BACK close  arrows browse
@@ -71,6 +75,25 @@
 部分告警数据未收到|Some alarm data is unavailable
 确认搜索  返回取消|ENTER search  BACK cancel
 方向键翻页  返回退出|Arrows  BACK exit
+方向键翻页  上次采样仅供参考|Arrows  Last sample only
+历史告警|Alarm history
+暂无历史告警|No alarm history
+逆变器通信中断|Inverter link lost
+告警历史缺失|Alarm history gap
+运行或告警数据缺失|Status or alarm data missing
+告警队列初始化失败|Alarm journal unavailable
+告警存储写入失败|Alarm journal write failed
+告警上报异常|Alarm upload failed or delayed
+告警时间未同步|Alarm time not synchronized
+逆变器告警数据已过期|Inverter alarm data expired
+面板告警|Panel alarm
+面板|Panel
+逆变器故障|Inverter fault
+逆变器告警|Inverter warning
+时间未知|Unknown
+发生|Occurred
+恢复|Recovered
+尚未收到恢复|Recovery not recorded
 确认进入  返回退出|ENTER open  BACK exit
 返回取消  确认保存|BACK cancel  ENTER save
 正在发送，请等待|Sending request
@@ -98,7 +121,7 @@
 消除发电机告警|Clear generator warning
 电池低压告警点|Battery low warning
 双输出截止电压|Output 2 cutoff voltage
-逆变器自动熄屏|Inverter screen sleep
+自动熄屏联动|Linked screen sleep
 继电器后软启动|Relay soft start
 逆变器蜂鸣静音|Inverter buzzer mute
 主输入变化警告|Input change warning
@@ -432,6 +455,7 @@ PV过压|PV overvoltage
 并机配置不兼容|Parallel config mismatch
 电池辅助电源故障|Battery auxiliary supply fault
 仅可在待机或市电模式修改|Edit in standby or grid mode
+仅可在待机时修改|Edit in standby only
 仅可在待机、市电或电池模式修改|Edit in standby, grid or battery mode
 光伏温度|Solar temp
 光伏1温度|Solar 1 temp
@@ -441,9 +465,15 @@ PV过压|PV overvoltage
 光伏优先|Solar first
 光伏、市电、电池|Solar, grid, battery
 光伏、电池、市电|Solar, battery, grid
-宽电压范围|Wide range
-窄电压范围|Narrow range
-发电机输入|Generator input
+家用设备模式(APP)|Appliance (APP)
+计算机设备模式(UPS)|Computer (UPS)
+发电机模式(GEN)|Generator (GEN)
+市电欠压|Grid undervoltage
+市电过压|Grid overvoltage
+市电断电|Grid power lost
+市电欠频|Grid underfrequency
+市电过频|Grid overfrequency
+测试版仅支持关机|Test build: OFF only
 光伏与市电|Solar and grid
 仅光伏|Solar only
 单机|Single unit
@@ -485,7 +515,7 @@ PV过压|PV overvoltage
 选择逆变器与电池的通信协议|Select the inverter-to-BMS protocol
 设置逆变器通信使用的电池地址|Set the battery communication address
 远程开启或关闭逆变器|Turn the inverter on or off remotely
-控制逆变器屏幕自动关闭|Set inverter display auto-off
+同步面板自动息屏开关|Sync panel screen timeout
 温度恢复后可自动重启|Restart when overheat protection clears
 过载恢复后可自动重启|Restart when overload protection clears
 过载时允许切换到市电旁路|Allow grid bypass on overload
@@ -494,7 +524,7 @@ PV过压|PV overvoltage
 继电器接通后启用软启动|Soft start after relay closes
 电池开路时发出告警|Warn when the battery circuit opens
 控制逆变器蜂鸣器是否静音|Mute the inverter buzzer
-允许逆变器界面自动返回首页|Return to the inverter home screen
+无操作60秒返回面板首页|Return home after 60 s idle
 主输入电源变化时发出告警|Warn when the main input changes
 限制电池放电的最大电流|Limit battery discharge current
 电量降到此值时关闭输出 2|Cut Output 2 at this battery SOC
@@ -507,3 +537,15 @@ PV过压|PV overvoltage
 光伏优先，再用电池，最后市电|Source order: solar, battery, grid
 发电机优先，不向市电回馈|Generator first. No grid export.
 负载优先使用光伏|Use solar first for the load
+6KU 并机深度搜索|6KU deep scan
+仅保存面板通信地址|Save on this panel only
+匹配|IDs
+只读搜索   地址 1-9|Read only   ID 1-9
+地址 %u/9   验证 %u/2|ID %u/9   Pass %u/2
+并机序号不变|Parallel ID unchanged
+当前地址已通过验证|Current address verified
+未找到匹配的 6KU|No verified 6KU
+机型和状态验证   2 次|Model + status   x2
+请核对地址，配置不变|Check IDs, no change
+请确认目标地址|Review address before saving
+返回停止   /   450 ms|Back cancels   /   450 ms

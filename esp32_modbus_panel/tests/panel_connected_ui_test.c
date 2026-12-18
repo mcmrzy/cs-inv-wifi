@@ -18,13 +18,6 @@ bool panel_firmware_catalog_select(unsigned i){selections++;cloud.index=i;return
 OtaResult panel_firmware_catalog_start(void){starts++;return OTA_RESULT_OK;}
 const char *ota_result_code(OtaResult result){(void)result;return "error";}
 void panel_weather_refresh(void){weather_refreshes++;}
-bool panel_weather_search(const char *s){(void)s;return true;}
-bool panel_weather_set_city(int i){return i==-1;}
-bool panel_weather_city(unsigned i,char *out,size_t n){(void)i;(void)out;(void)n;return false;}
-static char s_wifi_password[65];
-static void wifi_edit_reset(void){s_ui.editing=false;s_wifi_password[0]=0;}
-static bool keyboard_key(uint8_t k,unsigned limit){(void)limit;return k==DIRECT_KEY_ENTER;}
-static void keyboard_labels(uint8_t *keys,uint8_t submit){keys[KEY_ENTER]=submit;}
 #include "panel_firmware_ui.inc"
 #include "panel_weather_ui.inc"
 
@@ -47,8 +40,27 @@ int main(void)
     cloud.current_version=true;firmware_ui_tick();firmware_ui_key(DIRECT_KEY_ENTER);assert(!starts);
     cloud.current_version=false;firmware_ui_tick();firmware_ui_key(DIRECT_KEY_ENTER);assert(starts==1);
     firmware_ui_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_SUBMENU&&s_ui.selected==4);
+    s_ui.page=UI_UPGRADE;s_ui_data.ota.state=OTA_STATE_SUCCEEDED;
+    assert(!firmware_home_due(12000) && !firmware_home_due(22000));
+    const OtaState results[]={OTA_STATE_SUCCEEDED,OTA_STATE_CANCELLED,OTA_STATE_FAILED,OTA_STATE_ROLLED_BACK};
+    for(unsigned i=0;i<4;i++){
+        uint32_t wait=i<2?3000:8000,start=UINT32_MAX-500;
+        s_ui_data.ota_busy=true;
+        assert(!firmware_home_due(100) && !firmware_ui_tick());
+        assert(!firmware_home_due(100000));
+        s_ui_data.ota_busy=false;s_ui_data.ota.state=results[i];
+        assert(!firmware_home_due(start) && firmware_ui_tick());
+        firmware_ui_view(&view,false);assert(view.rows[6][0] && !view.key_labels[KEY_ENTER]);
+        firmware_ui_key(DIRECT_KEY_ENTER);assert(starts==1 && loads==2);
+        assert(!firmware_home_due(start+wait-1) && firmware_home_due(start+wait));
+        assert(!firmware_home_due(start+wait+1));
+    }
+    s_ui_data.ota_busy=true;assert(!firmware_home_due(50));
+    s_ui_data.ota_busy=false;assert(!firmware_home_due(60));
+    firmware_ui_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME);
+    s_ui.page=UI_UPGRADE;assert(!firmware_home_due(10100));
     s_ui.page=UI_WEATHER;weather_ui_view(&view,true);assert(strstr(view.rows[2],"等待联网"));
-    assert(view.key_labels[KEY_BACK]==KEY_RETURN && view.key_labels[KEY_RIGHT]==KEY_CITY &&
+    assert(view.key_labels[KEY_BACK]==KEY_RETURN && view.key_labels[KEY_RIGHT]==KEY_NONE &&
            view.key_labels[KEY_ENTER]==KEY_REFRESH && view.key_labels[KEY_LEFT]==KEY_NONE);
     s_weather.state=PANEL_WEATHER_LOCATION_FAILED;weather_ui_view(&view,false);assert(strstr(view.rows[2],"lookup failed"));
     s_weather.valid=s_weather.location_valid=true;s_weather.days=7;
@@ -60,10 +72,9 @@ int main(void)
     weather_ui_view(&view,false);assert(strstr(view.rows[0],"San Francisco")&&strstr(view.rows[1],"Clear")&&strstr(view.rows[7],"Rain"));
     assert(strstr(view.rows[1],"-2 / 24℃"));s_weather.stale=true;weather_ui_view(&view,true);assert(strstr(view.rows[0],"上次预报"));
     weather_ui_key(DIRECT_KEY_ENTER);assert(weather_refreshes==1);
-    weather_ui_key(DIRECT_KEY_RIGHT);assert(s_ui.detail_page==1&&!s_ui.editing);
-    weather_ui_key(DIRECT_KEY_RIGHT);assert(s_ui.editing);
-    weather_ui_key(DIRECT_KEY_ENTER);assert(!s_ui.editing&&s_ui.detail_page==1);
-    weather_ui_key(DIRECT_KEY_LEFT);assert(s_ui.detail_page==0);
+    weather_ui_key(DIRECT_KEY_RIGHT);weather_ui_key(DIRECT_KEY_RIGHT);
+    weather_ui_key(DIRECT_KEY_LEFT);weather_ui_key(DIRECT_KEY_UP);weather_ui_key(DIRECT_KEY_DOWN);
+    assert(s_ui.page==UI_WEATHER && !s_ui.detail_page && !s_ui.editing && weather_refreshes==1);
     weather_ui_key(DIRECT_KEY_BACK);assert(s_ui.page==UI_HOME);
     puts("PASS connected panel UI: catalog entry/list/retry/current-version/start, weather 7 days, location failure, history and return");
 }

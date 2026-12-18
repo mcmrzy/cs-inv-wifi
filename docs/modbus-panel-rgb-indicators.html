@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>四颗 RGB 状态灯 | Modbus 面板源码提取</title>
+  <style>
+    :root { color-scheme: light; --ink: #162b38; --muted: #49616e; --accent: #00635d; --border: #cbd9df; --paper: #fff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: #f1f6f7; font: 16px/1.7 system-ui, "Microsoft YaHei", sans-serif; }
+    .wrap { width: min(100% - 2rem, 980px); margin-inline: auto; }
+    header { padding: 2.8rem 0 2.3rem; background: #12383e; color: white; }
+    h1, h2, h3 { line-height: 1.25; }
+    h1 { margin: .3rem 0 .85rem; font-size: clamp(2rem, 5vw, 3.25rem); }
+    h2 { margin: 0 0 1rem; font-size: 1.5rem; }
+    h3 { margin: 1.45rem 0 .5rem; font-size: 1.12rem; }
+    p { margin: .6rem 0 .85rem; }
+    header p { max-width: 58rem; }
+    header .meta { margin: 0; color: #c4e3df; font-size: .89rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .4rem 1.3rem; padding: .9rem 0; }
+    a { color: var(--accent); text-underline-offset: .18em; }
+    a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+    section { margin: 0 0 1rem; padding: clamp(1rem, 3vw, 1.75rem); border: 1px solid var(--border); border-radius: .75rem; background: var(--paper); }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    caption { text-align: left; margin-bottom: .5rem; font-weight: 650; }
+    th, td { padding: .65rem .7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    thead { background: #e9f3f1; }
+    tbody th { font-weight: 600; }
+    .table { overflow-x: auto; margin: 1rem 0; }
+    .table:focus-visible { outline: 2px solid var(--accent); }
+    .compare { min-width: 36rem; }
+    .source { color: var(--muted); font-size: .92rem; }
+    .note { padding: .65rem .9rem; border-left: 3px solid var(--accent); background: #eff8f6; }
+    code, pre { font-family: "Cascadia Mono", Consolas, monospace; font-size: .91em; }
+    code { overflow-wrap: anywhere; }
+    pre { margin: .7rem 0; padding: .9rem; overflow: auto; background: #eaf1f4; border-radius: .4rem; }
+    summary { cursor: pointer; color: var(--accent); font-weight: 650; }
+    ol, ul { padding-left: 1.45rem; }
+    li + li { margin-top: .4rem; }
+    footer { padding: .35rem 0 1.8rem; color: var(--muted); font-size: .875rem; }
+    @media print {
+      body, header, section { background: white; color: black; }
+      header { padding: 0; }
+      header .meta { color: #333; }
+      .wrap { width: 100%; }
+      nav { display: none; }
+      section { border: 0; padding: .5rem 0; }
+      tr, pre { break-inside: avoid; }
+      thead { display: table-header-group; }
+      .compare { min-width: 0; }
+    }
+      details { margin: .75rem 0; border-top: 1px solid var(--border); padding-top: .75rem; }
+    details pre { max-height: 33rem; }
+    .chain { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin: 1rem 0; padding: 0; list-style: none; }
+    .chain li, .chain li + li { margin: 0; padding: .22rem .7rem; border: 1px solid var(--border); border-radius: .35rem; font-weight: 650; }
+    .chain .endpoint { background: #e9f3f1; }
+    button { margin: 0 0 .1rem; border: 1px solid var(--accent); border-radius: .35rem; background: #eff8f6; padding: .3rem .7rem; color: var(--accent); font: inherit; cursor: pointer; }
+    button:focus-visible, pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    @media print { button { display: none; } details pre { max-height: none; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <p class="meta">CS_INV_WIFI · Modbus 全功能面板 · 2026-11-23</p>
+      <h1>四颗 RGB 状态灯源码提取</h1>
+      <p>ESP32-C3 用 <strong>GPIO9</strong> 驱动 4 颗串联 WS2812。程序先把逆变器和网络状态转换成灯色，再按 <strong>GRB</strong> 字节序由 RMT 发送。本文的代码按当前工作区提取，包含尚未提交的灯序与网络逻辑。</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <nav aria-label="目录">
+      <a href="#chain">灯序与含义</a>
+      <a href="#timing">刷新与波形</a>
+      <a href="#code">源码提取</a>
+    </nav>
+    <section id="chain">
+      <h2>灯序与含义</h2>
+      <ol class="chain" aria-label="从 GPIO9 接入第一颗灯的 DIN，依次串接四颗">
+        <li class="endpoint">GPIO9 → DIN</li><li>RUN →</li><li>CHG →</li><li>NET →</li><li>ALM</li>
+      </ol>
+      <div class="table" tabindex="0" role="region" aria-label="四颗灯的状态规则">
+        <table>
+          <thead><tr><th scope="col">灯位</th><th scope="col">程序判断</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">第 1 颗 RUN<br>运行</th><td>故障、运行模式过期或未命中条件时熄灭。模式 0、1、9、10 黄呼吸，模式 2 黄常亮。模式 3～6 还要求端子和告警数据新鲜。模式 3 有输出且市电正常时绿常亮。模式 4～6 有输出时通常蓝常亮，市电正常且新鲜的 <code>0x0044</code> 第 7 位为 1 时绿常亮。这组运行模式的其余情况黄呼吸。</td></tr>
+            <tr><th scope="row">第 2 颗 CHG<br>电池充放</th><td>低电或命中电池限流、保护位时黄呼吸。放电蓝呼吸，充电绿呼吸。方向为零、满电且没有明确的放电流向时绿常亮，其余已连接的零方向状态蓝常亮。电池未接、缺少有效的模式或端子及告警数据时熄灭。正常充放判断还要求电池电流新鲜。</td></tr>
+            <tr><th scope="row">第 3 颗 NET<br>联网</th><td>从高到低依次检查 BLE 已连接（蓝常亮）、MQTT 云已连接（绿常亮）、BLE 配网中（蓝呼吸）、配置过 Wi-Fi 且链路重连（红呼吸）、仅 Wi-Fi 已连接（黄常亮），其余熄灭。MQTT 掉线重连条件要求之前至少连过一次云端。</td></tr>
+            <tr><th scope="row">第 4 颗 ALM<br>故障与告警</th><td>故障红常亮，告警或本机提示黄常亮，其余熄灭。开机 5 秒后，模式或告警数据缺失也会黄常亮。缓存中仍保留的故障字或模式 7 可继续触发红灯。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>主要寄存器是 <code>0x0042</code> 模式、<code>0x0043</code> 端子状态、<code>0x0044</code> 流向、<code>0x0046–0x0049</code> 故障与告警、<code>0x0081</code> 有符号电池电流。电流正数为放电，负数为充电。3KU 另外转换端子电池状态编码，电流为零时可用同一采样时刻且新鲜的 <code>0x0085</code> 功率判方向。<a href="../esp32_modbus_panel/main/panel_indicators.c">状态判断</a> · <a href="../esp32_modbus_panel/main/panel_model.c">充放方向</a></p>
+    </section>
+    <section id="timing">
+      <h2>刷新、亮度与波形</h2>
+      <ul>
+        <li>应用启动并通过 GPIO 检查后调用 <code>full_indicators_init()</code>，首帧发全零。GPIO9 同时是 BOOT 脚，ROM 采样后才由应用接管。全功能版默认亮度 <code>24/255</code>。<a href="../esp32_modbus_panel/full/app_main.c">启动入口</a> · <a href="../esp32_modbus_panel/full/sdkconfig.defaults">板级配置</a></li>
+        <li>现有 <code>main_loop_task()</code> 每轮调用一次 <code>indicators_tick()</code>，周期末延时 100 ms。驱动读取 Modbus 快照并检查上下文代次，通过状态策略生成 12 字节。亮度由面板显示设置持久化，运行时通过原子变量传给灯控。<a href="../esp32_modbus_panel/full/app_main.c">主循环</a> · <a href="../esp32_modbus_panel/full/full_panel_runtime.inc">偏好设置应用</a> · <a href="../esp32_modbus_panel/full/panel_preferences.c">NVS 保存</a></li>
+        <li>呼吸亮度按 2 秒周期做整数平滑插值，亮度上限大于零时谷底保留 1。黄色使用红色全幅和约一半的绿色。亮度为零时所有颜色发零。</li>
+        <li>RMT 以 20 MHz 计时。每位 1.25 µs，对应约 800 kbit/s。0 位高 350 ns、低 900 ns，1 位高 700 ns、低 550 ns。96 个数据符号后追加一个全低符号，合计 300 µs 锁存。</li>
+        <li>硬件通道预留 144 个符号、队列深度 1。发送后等待至多 20 ms。上一帧仍在发送时保留缓冲区，成功完成后才更新上次帧缓存，相同的 12 字节会跳过发送。<a href="../esp32_modbus_panel/full/panel_indicators_hw.c">RMT 驱动</a></li>
+      </ul>
+    </section>
+    <section id="code">
+      <h2>源码提取</h2>
+      <p>前四项是完整 C 源文件及头文件。展开即可查看和下载。集成摘录包含网络状态、电池方向、构建选项和亮度入口。编译仍使用原工程的 <code>panel_types.h</code>、<code>panel_bus.h</code> 和 ESP-IDF RMT。</p>
+      <details>
+        <summary>状态接口 · panel_indicators.h</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/main/panel_indicators.h"><code>esp32_modbus_panel/main/panel_indicators.h</code></a></p>
+        <button type="button" data-source="policy-h" data-filename="panel_indicators.h" hidden>下载 C 源文件</button>
+        <pre tabindex="0"><code id="policy-h">#pragma once
+#include &quot;panel_types.h&quot;
+#define PANEL_LED_COUNT 4U
+#define PANEL_LED_BYTES 12U
+#define PANEL_LED_SYMBOLS 97U
+#define PANEL_LED_RMT_HZ 20000000U
+typedef enum {LED_RUN,LED_CHG,LED_NET,LED_ALM} panel_led_index_t;
+typedef enum {LED_OFF,LED_GREEN,LED_BLUE,LED_YELLOW,LED_RED} panel_led_color_t;
+typedef enum {LED_STEADY,LED_BREATHE} panel_led_pattern_t;
+typedef struct {panel_led_color_t color;panel_led_pattern_t pattern;} panel_led_t;
+typedef struct {bool enabled,wifi,cloud,ble,provisioning,reconnecting,local_warning;} panel_led_network_t;
+typedef struct {uint16_t high,low;} panel_led_pulse_t;
+void panel_indicators_policy(const panel_snapshot_t *,const panel_led_network_t *,uint32_t now_ms,panel_led_t out[4]);
+void panel_indicators_grb(const panel_led_t in[4],uint32_t now_ms,uint8_t brightness,uint8_t out[12]);
+size_t panel_indicators_encode(const uint8_t grb[12],panel_led_pulse_t *out,size_t capacity);&#10;</code></pre>
+      </details>
+      <details>
+        <summary>灯态规则、呼吸曲线及编码 · panel_indicators.c</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/main/panel_indicators.c"><code>esp32_modbus_panel/main/panel_indicators.c</code></a></p>
+        <button type="button" data-source="policy-c" data-filename="panel_indicators.c" hidden>下载 C 源文件</button>
+        <pre tabindex="0"><code id="policy-c">#include &quot;panel_indicators.h&quot;
+
+static bool fresh(const panel_snapshot_t *s,uint16_t reg,uint16_t *value)
+{return panel_fresh(s,reg) &amp;&amp; panel_value(s,reg,value);}
+static uint16_t cached(const panel_snapshot_t *s,uint16_t reg)
+{uint16_t value=0;(void)panel_value(s,reg,&amp;value);return value;}
+static panel_led_t steady(panel_led_color_t c){return (panel_led_t){c,LED_STEADY};}
+static panel_led_t breathe(panel_led_color_t c){return (panel_led_t){c,LED_BREATHE};}
+
+void panel_indicators_policy(const panel_snapshot_t *s,const panel_led_network_t *net,uint32_t now,panel_led_t out[4])
+{
+    if(!out)return;
+    for(unsigned i=0;i&lt;4;i++)out[i]=steady(LED_OFF);
+    uint16_t mode=0,terminal=0,flow=0;
+    bool mode_ok=fresh(s,0x42,&amp;mode) &amp;&amp; mode&lt;=10;
+    bool terminal_ok=fresh(s,0x43,&amp;terminal);
+    bool flow_ok=fresh(s,0x44,&amp;flow);
+    uint16_t f1=cached(s,0x46),f2=cached(s,0x47),w1=cached(s,0x48),w2=cached(s,0x49);
+    uint16_t old_mode;
+    bool fault=f1 || f2 || (panel_value(s,0x42,&amp;old_mode) &amp;&amp; old_mode==7) ||
+        (terminal_ok &amp;&amp; ((terminal&gt;&gt;6)&amp;3U)==3U);
+    bool alarm_fresh=panel_fresh(s,0x46) &amp;&amp; panel_fresh(s,0x47) &amp;&amp;
+                     panel_fresh(s,0x48) &amp;&amp; panel_fresh(s,0x49);
+    bool warning=w1 || w2 || (terminal_ok &amp;&amp; ((terminal&gt;&gt;6)&amp;3U)==2U);
+    /* A lost link never clears the last observed fault. Missing alarm/status
+     * data is a local warning after a five-second startup grace period. */
+    if(fault)out[LED_ALM]=steady(LED_RED);
+    else if(warning || (now&gt;=5000U &amp;&amp; (!mode_ok || !alarm_fresh)))out[LED_ALM]=steady(LED_YELLOW);
+
+    if(mode_ok &amp;&amp; !fault){
+        if(mode==0 || mode==1 || mode==9 || mode==10)out[LED_RUN]=breathe(LED_YELLOW);
+        else if(mode==2)out[LED_RUN]=steady(LED_YELLOW);
+        else if(mode&gt;=3 &amp;&amp; mode&lt;=6 &amp;&amp; terminal_ok &amp;&amp; alarm_fresh){
+            bool output=((terminal&gt;&gt;6)&amp;3U)==1U;
+            bool grid=(terminal&amp;3U)==2U;
+            if(output &amp;&amp; mode==3 &amp;&amp; grid)out[LED_RUN]=steady(LED_GREEN);
+            else if(output &amp;&amp; mode!=3)
+                out[LED_RUN]=steady(grid &amp;&amp; flow_ok &amp;&amp; (flow&amp;(1U&lt;&lt;7))?LED_GREEN:LED_BLUE);
+            else out[LED_RUN]=breathe(LED_YELLOW);
+        }
+    }
+    /* V1.27 0043: battery 0=absent/short,1=low,2=discharge,3=charge,4=full.
+     * 0081 is signed 0.1A, POSITIVE discharge / NEGATIVE charge.
+     * Match the screen&#x27;s signed-current direction, including +/-0.1A.
+     * Cached current must not turn a terminal flag into a live green light. */
+    if(mode_ok &amp;&amp; terminal_ok &amp;&amp; panel_fresh(s,0x48) &amp;&amp; panel_fresh(s,0x49)){
+        unsigned battery=(terminal&gt;&gt;8)&amp;7U;
+        bool is_3ku=panel_is_3ku(s);
+        if(is_3ku){
+            /* Map 3KU discharge/charge/full/low to the common LED policy. */
+            static const uint8_t battery_states[]={0,2,3,4,1,0,0,0};
+            battery=battery_states[battery];
+        }
+        if(battery&gt;=1 &amp;&amp; battery&lt;=4 &amp;&amp; !(w1&amp;1U)){
+            bool limited=battery==1 || (f1&amp;0x0078U) || (f2&amp;(1U&lt;&lt;9)) ||
+                (w1&amp;0x006eU) || (w2&amp;0x007cU);
+            uint16_t current_raw=0;bool current_ok=fresh(s,0x81,&amp;current_raw);
+            int direction=panel_battery_direction(s);
+            if(limited)out[LED_CHG]=breathe(LED_YELLOW);
+            else if(current_ok){
+                if(direction&gt;0)out[LED_CHG]=breathe(LED_BLUE);
+                else if(direction&lt;0)out[LED_CHG]=breathe(LED_GREEN);
+                else if(battery==4 &amp;&amp; (!flow_ok || !(flow&amp;(1U&lt;&lt;8))))out[LED_CHG]=steady(LED_GREEN);
+                else out[LED_CHG]=steady(LED_BLUE); /* Connected, no measured flow. */
+            }
+        }
+    }
+    if(net){
+        if(net-&gt;local_warning &amp;&amp; out[LED_ALM].color!=LED_RED)out[LED_ALM]=steady(LED_YELLOW);
+        if(net-&gt;ble)out[LED_NET]=steady(LED_BLUE);
+        else if(net-&gt;cloud)out[LED_NET]=steady(LED_GREEN);
+        else if(net-&gt;provisioning)out[LED_NET]=breathe(LED_BLUE);
+        else if(net-&gt;enabled &amp;&amp; net-&gt;reconnecting)out[LED_NET]=breathe(LED_RED);
+        else if(net-&gt;wifi)out[LED_NET]=steady(LED_YELLOW);
+    }
+}
+
+static uint8_t breathing_level(uint32_t now,uint8_t ceiling)
+{
+    if(!ceiling)return 0;
+    unsigned phase=now%2000U;
+    unsigned ramp=phase&lt;=1000U?phase:2000U-phase;
+    unsigned x=(ramp*256U+500U)/1000U;
+    /* Smoothstep gives zero slope at both ends, without a float or sine table.
+     * Keep one PWM count at the trough so breathing never becomes an off gap. */
+    unsigned eased=(x*x*(768U-2U*x)+32768U)&gt;&gt;16;
+    return (uint8_t)(1U+((ceiling-1U)*eased+128U)/256U);
+}
+
+void panel_indicators_grb(const panel_led_t in[4],uint32_t now,uint8_t brightness,uint8_t out[12])
+{
+    if(!out)return;
+    for(unsigned i=0;i&lt;4;i++){
+        out[i*3]=out[i*3+1]=out[i*3+2]=0;
+        if(!in)continue;
+        uint8_t level=in[i].pattern==LED_BREATHE?breathing_level(now,brightness):brightness;
+        /* WS2812 wire order G7..G0 R7..R0 B7..B0. */
+        if(in[i].color==LED_GREEN)out[i*3]=level;
+        /* Reduce green in yellow so the panel LEDs look warmer. */
+        if(in[i].color==LED_YELLOW)out[i*3]=(uint8_t)((level+1U)/2U);
+        if(in[i].color==LED_RED || in[i].color==LED_YELLOW)out[i*3+1]=level;
+        if(in[i].color==LED_BLUE)out[i*3+2]=level;
+    }
+}
+size_t panel_indicators_encode(const uint8_t grb[12],panel_led_pulse_t *out,size_t capacity)
+{
+    if(!grb || !out || capacity&lt;PANEL_LED_SYMBOLS)return 0;
+    for(unsigned i=0;i&lt;96;i++)
+        out[i]=(grb[i/8]&amp;(0x80U&gt;&gt;(i%8)))?(panel_led_pulse_t){14,11}:(panel_led_pulse_t){7,18};
+    /* 20MHz: 350/900ns for 0, 700/550ns for 1; 300us low latch. */
+    out[96]=(panel_led_pulse_t){3000,3000};return PANEL_LED_SYMBOLS;
+}&#10;</code></pre>
+      </details>
+      <details>
+        <summary>硬件接口 · panel_indicators_hw.h</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/full/panel_indicators_hw.h"><code>esp32_modbus_panel/full/panel_indicators_hw.h</code></a></p>
+        <button type="button" data-source="driver-h" data-filename="panel_indicators_hw.h" hidden>下载 C 源文件</button>
+        <pre tabindex="0"><code id="driver-h">#pragma once
+#include &quot;panel_indicators.h&quot;
+bool full_indicators_init(int gpio);
+void full_indicators_set_brightness(uint8_t brightness);
+void full_indicators_tick(const panel_led_network_t *network);&#10;</code></pre>
+      </details>
+      <details>
+        <summary>RMT 发送及链路顺序 · panel_indicators_hw.c</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/full/panel_indicators_hw.c"><code>esp32_modbus_panel/full/panel_indicators_hw.c</code></a></p>
+        <button type="button" data-source="driver-c" data-filename="panel_indicators_hw.c" hidden>下载 C 源文件</button>
+        <pre tabindex="0"><code id="driver-c">#include &quot;panel_indicators_hw.h&quot;
+#include &lt;string.h&gt;
+#include &lt;stdatomic.h&gt;
+#ifdef PANEL_INDICATORS_HOST
+#include &quot;indicator_test_sdk.h&quot;
+#else
+#include &quot;panel_bus.h&quot;
+#include &quot;driver/rmt_tx.h&quot;
+#include &quot;driver/rmt_encoder.h&quot;
+#include &quot;esp_log.h&quot;
+#include &quot;esp_timer.h&quot;
+#include &quot;sdkconfig.h&quot;
+#endif
+
+static const char *TAG=&quot;panel_led&quot;;
+static rmt_channel_handle_t s_channel;
+static rmt_encoder_handle_t s_encoder;
+static bool s_ready,s_pending,s_have_last;
+static atomic_uchar s_brightness=CONFIG_PANEL_LED_BRIGHTNESS;
+static uint8_t s_last[12],s_pending_pixels[12];
+/* The bus snapshot and payload stay in DRAM, not on main_loop&#x27;s stack. */
+static panel_snapshot_t s_snapshot;
+static panel_led_pulse_t s_pulses[PANEL_LED_SYMBOLS];
+static rmt_symbol_word_t s_symbols[PANEL_LED_SYMBOLS];
+static uint32_t s_next_error;
+static bool s_chg_reported;
+static unsigned s_chg_state;
+
+static void report_chg(const panel_led_t *led,uint32_t now,bool valid)
+{
+    unsigned state=(unsigned)led-&gt;color*2U+(unsigned)led-&gt;pattern;
+    if(s_chg_reported &amp;&amp; state==s_chg_state)return;
+    const uint16_t regs[]={0x42,0x43,0x44,0x81,0x85};
+    uint16_t values[5]={0xffff,0xffff,0xffff,0xffff,0xffff};
+    unsigned fresh_mask=0;
+    for(unsigned i=0;i&lt;5;i++){
+        (void)panel_value(&amp;s_snapshot,regs[i],&amp;values[i]);
+        if(panel_fresh(&amp;s_snapshot,regs[i]))fresh_mask|=1U&lt;&lt;i;
+    }
+    ESP_LOGI(TAG,&quot;CHG color=%u pattern=%u valid=%u profile=%u detected=%u fresh=%X mode=%04X terminal=%04X flow=%04X current_raw=%04X power_raw=%04X current_age_ms=%lu&quot;,
+        (unsigned)led-&gt;color,(unsigned)led-&gt;pattern,(unsigned)valid,(unsigned)s_snapshot.config.profile_override,
+        (unsigned)s_snapshot.detected_profile,fresh_mask,(unsigned)values[0],(unsigned)values[1],
+        (unsigned)values[2],(unsigned)values[3],(unsigned)values[4],(unsigned long)(now-panel_stamp(&amp;s_snapshot,0x81)));
+    s_chg_reported=true;s_chg_state=state;
+}
+
+static void report(esp_err_t err)
+{
+    uint32_t now=(uint32_t)(esp_timer_get_time()/1000);
+    if(!s_next_error || (int32_t)(now-s_next_error)&gt;=0){
+        ESP_LOGW(TAG,&quot;WS2812 driver: %s; inverter tasks continue&quot;,esp_err_to_name(err));
+        s_next_error=now+30000U;
+    }
+}
+static bool finish_pending(unsigned timeout_ms)
+{
+    if(!s_pending)return true;
+    esp_err_t err=rmt_tx_wait_all_done(s_channel,(int)timeout_ms);
+    if(err!=ESP_OK){if(timeout_ms || err!=ESP_ERR_TIMEOUT)report(err);return false;}
+    s_pending=false;s_have_last=true;memcpy(s_last,s_pending_pixels,sizeof(s_last));return true;
+}
+static void send_pixels(const uint8_t pixels[12])
+{
+    if(!finish_pending(0))return; /* Never overwrite a live RMT payload. */
+    if(s_have_last &amp;&amp; !memcmp(s_last,pixels,12))return;
+    if(panel_indicators_encode(pixels,s_pulses,PANEL_LED_SYMBOLS)!=PANEL_LED_SYMBOLS)return;
+    for(unsigned i=0;i&lt;PANEL_LED_SYMBOLS;i++)s_symbols[i]=(rmt_symbol_word_t){
+        .level0=i&lt;96,.duration0=s_pulses[i].high,.level1=0,.duration1=s_pulses[i].low};
+    const rmt_transmit_config_t tx={.loop_count=0,.flags.eot_level=0};
+    esp_err_t err=rmt_transmit(s_channel,s_encoder,s_symbols,sizeof(s_symbols),&amp;tx);
+    if(err!=ESP_OK){report(err);return;}
+    memcpy(s_pending_pixels,pixels,12);s_pending=true;
+    (void)finish_pending(20);
+}
+bool full_indicators_init(int gpio)
+{
+    if(gpio&lt;0)return false;
+    if(s_ready)return true;
+    /* ESP32-C3 has 4 x 48 RMT words. Reserve 3 contiguous blocks on TX0:
+     * all 96 data bits + 300us latch + EOF fit before transmission starts,
+     * avoiding a mid-frame refill under WiFi/BLE/flash interrupt latency. */
+    const rmt_tx_channel_config_t channel={.gpio_num=gpio,.clk_src=RMT_CLK_SRC_DEFAULT,
+        .resolution_hz=PANEL_LED_RMT_HZ,.mem_block_symbols=144,.trans_queue_depth=1};
+    esp_err_t err=rmt_new_tx_channel(&amp;channel,&amp;s_channel);
+    if(err!=ESP_OK){report(err);return false;}
+    const rmt_copy_encoder_config_t copy={};
+    err=rmt_new_copy_encoder(&amp;copy,&amp;s_encoder);
+    if(err!=ESP_OK){rmt_del_channel(s_channel);s_channel=NULL;report(err);return false;}
+    err=rmt_enable(s_channel);
+    if(err!=ESP_OK){rmt_del_encoder(s_encoder);rmt_del_channel(s_channel);s_encoder=NULL;s_channel=NULL;report(err);return false;}
+    s_ready=true;
+    const uint8_t off[12]={0};send_pixels(off);
+    ESP_LOGI(TAG,&quot;WS2812 GPIO%d count=4 order=RUN/CHG/NET/ALM GRB brightness=%u/255&quot;,
+        gpio,(unsigned)CONFIG_PANEL_LED_BRIGHTNESS);
+    return true;
+}
+void full_indicators_set_brightness(uint8_t brightness)
+{
+    atomic_store(&amp;s_brightness,brightness);
+}
+void full_indicators_tick(const panel_led_network_t *network)
+{
+    if(!s_ready || !finish_pending(0))return;
+    uint32_t now=(uint32_t)(esp_timer_get_time()/1000);
+    bool valid=panel_bus_snapshot(&amp;s_snapshot) &amp;&amp; s_snapshot.context_generation==panel_bus_context_generation();
+    panel_led_t leds[4];uint8_t pixels[12];
+    panel_indicators_policy(valid?&amp;s_snapshot:NULL,network,now,leds);
+    report_chg(&amp;leds[LED_CHG],now,valid);
+    const panel_led_t chain[]={leds[LED_RUN],leds[LED_CHG],leds[LED_NET],leds[LED_ALM]};
+    panel_indicators_grb(chain,now,atomic_load(&amp;s_brightness),pixels);
+    send_pixels(pixels);
+}&#10;</code></pre>
+      </details>
+      <details>
+        <summary>网络状态如何传入灯控 · indicators_tick()</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/full/app_main.c"><code>esp32_modbus_panel/full/app_main.c</code></a></p>
+
+        <pre tabindex="0"><code id="network-c">static void indicators_tick(void)
+{
+    static bool cloud_seen;
+    const bool configured=storage_has_wifi_config() || WIFI_DEFAULT_SSID[0];
+    const bool wifi=wifi_sta_is_connected(),cloud=mqtt_is_connected();
+    if(cloud)cloud_seen=true;
+    const bool available=ble_prov_is_ready() &amp;&amp; !ble_prov_is_suspended();
+    const bool provisioning=available &amp;&amp; (atomic_load(&amp;s_prov_busy) || !configured);
+    const panel_led_network_t network={
+        .enabled=configured || wifi || cloud || available,
+        .local_warning=full_alarm_needs_attention(),
+        .wifi=wifi,.cloud=cloud,.ble=ble_prov_is_connected(),.provisioning=provisioning,
+        .reconnecting=configured &amp;&amp; (!wifi || (cloud_seen &amp;&amp; !cloud))};
+    full_indicators_tick(&amp;network);
+}&#10;</code></pre>
+      </details>
+      <details>
+        <summary>电池充放方向 · panel_battery_direction()</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/main/panel_model.c"><code>esp32_modbus_panel/main/panel_model.c</code></a></p>
+
+        <pre tabindex="0"><code id="battery-c">int panel_battery_direction(const panel_snapshot_t *s)
+{
+    uint16_t raw=0;
+    if(!panel_fresh(s,0x81) || !panel_value(s,0x81,&amp;raw))return 0;
+    int16_t value=(int16_t)raw;
+    if(!value &amp;&amp; panel_is_3ku(s) &amp;&amp; panel_fresh(s,0x85) &amp;&amp;
+       panel_stamp(s,0x85)==panel_stamp(s,0x81) &amp;&amp; panel_value(s,0x85,&amp;raw))
+        value=(int16_t)raw;
+    return (value&gt;0)-(value&lt;0);
+}&#10;</code></pre>
+      </details>
+      <details>
+        <summary>Kconfig 选项 · 数据脚和默认亮度</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/main/Kconfig.projbuild"><code>esp32_modbus_panel/main/Kconfig.projbuild</code></a></p>
+
+        <pre tabindex="0"><code id="config-options">    config PANEL_LED_GPIO
+        int &quot;WS2812 status LED data GPIO (-1 disables the chain)&quot;
+        range -1 21
+        default -1
+    config PANEL_LED_BRIGHTNESS
+        int &quot;WS2812 status LED brightness (0=off, 255=maximum)&quot;
+        range 0 255
+        default 24&#10;</code></pre>
+      </details>
+      <details>
+        <summary>Modbus 全功能版配置 · GPIO9，亮度 24</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/full/sdkconfig.defaults"><code>esp32_modbus_panel/full/sdkconfig.defaults</code></a></p>
+
+        <pre tabindex="0"><code id="config-full">CONFIG_PANEL_LED_GPIO=9
+CONFIG_PANEL_LED_BRIGHTNESS=24&#10;</code></pre>
+      </details>
+      <details>
+        <summary>屏幕设置如何应用亮度 · panel_apply_preferences()</summary>
+        <p class="source">来源 <a href="../esp32_modbus_panel/full/full_panel_runtime.inc"><code>esp32_modbus_panel/full/full_panel_runtime.inc</code></a></p>
+
+        <pre tabindex="0"><code id="brightness-c">static void panel_apply_preferences(const panel_preferences_t *p,bool preview) {
+    static bool feedback_configured;
+    panel_feedback_settings_t feedback=p-&gt;feedback;
+    if(!p-&gt;buzzer)feedback.beep_mode=PANEL_BEEP_OFF;
+    panel_feedback_settings_t previous=panel_feedback_preferences();
+    if(!feedback_configured || previous.beep_mode!=feedback.beep_mode){
+        direct_buzzer_set_volume((uint8_t)panel_feedback_beep_percent(feedback.beep_mode));
+        direct_buzzer_set_enabled(p-&gt;buzzer!=0);
+    }
+    if(!feedback_configured || previous.led_brightness!=feedback.led_brightness)
+        full_indicators_set_brightness(feedback.led_brightness);
+    panel_feedback_set_preferences(feedback);
+    feedback_configured=true;
+    s_local_alarm=p-&gt;alarm;s_local_buzzer=p-&gt;buzzer;s_local_blank=p-&gt;blank;
+    s_saved_style=p-&gt;style;s_saved_display=p-&gt;display;s_timezone=p-&gt;timezone;
+    panel_display_set_preferences(s_saved_display);
+    if(preview){s_preview_style=s_saved_style;s_preview_display=s_saved_display;}
+    full_backlight_set(s_preview_display.brightness,s_blank);
+}
+static bool panel_save_local(unsigned fields) {
+    panel_preferences_t next={.alarm=s_local_alarm,.buzzer=s_local_buzzer,.blank=s_local_blank,
+        .timezone=s_timezone,.style=s_saved_style,.display=s_saved_display};
+    if(!panel_preferences_update(&amp;next,fields))return false;
+    full_ui_reload_local_preferences();return true;
+}&#10;</code></pre>
+      </details>
+      <p class="source">对应的主机测试包含灯态、GRB 排列、充放方向、RMT 脉宽与传输超时。<a href="../esp32_modbus_panel/tests/indicators_test.c">状态与编码测试</a> · <a href="../esp32_modbus_panel/tests/indicators_hw_test.c">硬件发送模拟</a></p>
+    </section>
+  </main>
+  <footer class="wrap">本页按当前工作区源码生成。</footer>
+  <script>
+    for (const button of document.querySelectorAll("button[data-source]")) {
+      button.hidden = false;
+      button.addEventListener("click", () => {
+        const source = document.getElementById(button.dataset.source).textContent;
+        const url = URL.createObjectURL(new Blob([source], { type: "text/plain;charset=utf-8" }));
+        const download = document.createElement("a");
+        download.href = url;
+        download.download = button.dataset.filename;
+        document.body.append(download);
+        download.click();
+        download.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+    }
+  </script>
+</body>
+</html>

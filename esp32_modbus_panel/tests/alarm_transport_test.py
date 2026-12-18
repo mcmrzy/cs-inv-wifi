@@ -105,7 +105,8 @@ int main(void){
 for mode in [0,1]:run('alarm_ownership_'+str(mode),harness,['-DPANEL_FULL_DIRECT='+str(mode)])
 
 bus=(root/'main/panel_bus.c').read_text(encoding='utf-8')
-status_poll=bus[bus.index('} else if((int32_t)(now-next_status)>=0)'):bus.index('next_status = uptime(NULL) + 500;')]
+status_poll=bus[bus.index('else if(!slow_reads && (int32_t)(now-next_status)>=0)'):bus.index('next_status = uptime(NULL) + ')]
+assert 'case SLOW_ALARM:' in bus and 'poll_block(0x46,4)' in bus.split('case SLOW_ALARM:',1)[1].split('case SLOW_PV:',1)[0]
 assert 'poll_block(0x41, 4)' in status_poll
 assert status_poll.index('poll_realtime(0x46, 4)')>status_poll.index('poll_block(0x41, 4)')
 assert status_poll.index('poll_realtime(0x46, 4)')>status_poll.index('poll_block(0x41, 1)')

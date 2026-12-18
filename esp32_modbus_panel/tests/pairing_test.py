@@ -81,7 +81,8 @@ typedef enum {CLOUD_BINDING_UNKNOWN,CLOUD_BINDING_BOUND} cloud_binding_state_t;
 static cloud_binding_state_t cloud_binding_get(void){return CLOUD_BINDING_UNKNOWN;}
 static uint32_t clock_ms=1000;
 static uint32_t now_ms(void){return clock_ms;}
-static bool storage_has_wifi_config(void){return true;}
+static bool configured=true;
+static bool panel_wifi_configured(void){return configured;}
 #define WIFI_DEFAULT_SSID ""
 enum {UI_HOME,UI_PHONE_SETUP,UI_REVIEW,UI_MENU};
 static struct {bool editing,pending;unsigned page;} s_ui;
@@ -111,6 +112,9 @@ int main(void){
  strcpy(g_device_sn,vectors[0].sn);onboarding_inputs_t input=panel_onboarding_inputs();
  assert(input.identity_ready&&s_pair_ready&&!strcmp(s_pair_pin,vectors[0].expected));
  unsigned before=hmac_calls;clock_ms++;panel_onboarding_inputs();assert(hmac_calls==before);
+ configured=false;clock_ms+=60000;input=panel_onboarding_inputs();
+ assert(!input.has_wifi && input.identity_ready && hmac_calls==before);
+ configured=true;
  s_onboarding_qr.ready=true;strcpy(s_onboarding_qr.payload,"old-qr");
  strcpy(g_device_sn,vectors[1].sn);input=panel_onboarding_inputs();
  assert(input.identity_ready&&!strcmp(s_pair_pin,vectors[1].expected));

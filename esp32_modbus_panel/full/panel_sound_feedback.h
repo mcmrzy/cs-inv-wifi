@@ -4,7 +4,7 @@
 #include "panel_sound.h"
 
 typedef struct {
-    uint16_t inverter[4];
+    uint16_t inverter[4],grid_alerts;
     uint16_t bms_warning;
     uint16_t bms_protection;
     bool inverter_seen;

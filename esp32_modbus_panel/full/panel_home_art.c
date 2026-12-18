@@ -1,9 +1,12 @@
 #include "panel_home_art.h"
+#include "panel_display_settings.h"
 #include <string.h>
 
-enum { ART_BLOCK_ROWS = 16, ART_MAX_WIDTH = 116 };
+enum { ART_BLOCK_ROWS = 16, ART_MAX_WIDTH = 276 };
 _Static_assert(LV_COLOR_DEPTH==16 && !LV_COLOR_16_SWAP,"Art uses native RGB565");
+#if !PANEL_FLOW_ONLY
 #include "panel_home_art.inc"
+#endif
 
 void panel_indexed_art_draw(lv_draw_ctx_t *ctx, const panel_indexed_art_t *art, int x, int y)
 {
@@ -56,7 +59,9 @@ void panel_indexed_art_draw(lv_draw_ctx_t *ctx, const panel_indexed_art_t *art, 
     }
 }
 
+#if !PANEL_FLOW_ONLY
 void panel_home_art_draw(lv_draw_ctx_t *ctx, int x, int y)
 {
     panel_indexed_art_draw(ctx, &house_art, x, y);
 }
+#endif

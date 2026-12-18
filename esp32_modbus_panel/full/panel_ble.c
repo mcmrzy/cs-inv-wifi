@@ -3,6 +3,7 @@
 #include "ble_ct_cmd.h"
 #include "panel_bus.h"
 #include "panel_catalog.h"
+#include "panel_control.h"
 #include "panel_locale.h"
 #include "ota_service.h"
 #include "cJSON.h"
@@ -71,13 +72,16 @@ static const char *panel_info(cJSON *actual)
     panel_profile_t configured=panel_effective_profile(&snapshot);
     bool confirmed=panel_profile_supported(configured);
     panel_profile_t model=confirmed?configured:snapshot.detected_profile;
+    bool online=panel_online(&snapshot);
+    int output=online?panel_power_output_state(&snapshot):-1;
     return cJSON_AddStringToObject(actual,"model",panel_profile_name(model)) &&
         cJSON_AddNumberToObject(actual,"count",panel_setting_count()) &&
-        cJSON_AddBoolToObject(actual,"online",panel_online(&snapshot)) &&
+        cJSON_AddBoolToObject(actual,"online",online) &&
         cJSON_AddNumberToObject(actual,"context",snapshot.context_generation) &&
         cJSON_AddBoolToObject(actual,"confirmed",confirmed) &&
-        cJSON_AddBoolToObject(actual,"power_on",panel_setting_allowed(&snapshot,0x4123,1)) &&
-        cJSON_AddBoolToObject(actual,"power_off",panel_setting_allowed(&snapshot,0x4123,2))
+        (output<0 || cJSON_AddBoolToObject(actual,"ac_output_on",output==1)) &&
+        cJSON_AddBoolToObject(actual,"power_on",output==0 && panel_setting_allowed(&snapshot,0x4123,1)) &&
+        cJSON_AddBoolToObject(actual,"power_off",output==1 && panel_setting_allowed(&snapshot,0x4123,2))
         ?NULL:"RESULT_UNAVAILABLE";
 }
 
@@ -206,7 +210,8 @@ static int configure_or_scan(const char *id, double value, const cJSON *params, 
             !panel_ble_read_uint(params, "profile", PANEL_PROFILE_COUNT - 1, &profile))
             return BLE_CMD_OUT_OF_RANGE;
         command.type = PANEL_CMD_CONFIG;
-        command.config = (panel_config_t){.address = address, .baud = baud, .parity = parity, .profile_override = profile};
+        command.config = (panel_config_t){.address = address, .baud = baud, .parity = parity,
+            .profile_override = profile, .wiring = snapshot.config.wiring};
         if (!panel_config_valid(&command.config)) return BLE_CMD_OUT_OF_RANGE;
         if (snapshot.profile_locked && profile != (uint32_t)snapshot.config.profile_override)
             return BLE_CMD_UNSUPPORTED;
@@ -250,12 +255,16 @@ static int write_panel(const char *id,double value,const cJSON *params,uint32_t 
     if(snapshot.command_busy || snapshot.scanning)return BLE_CMD_BUSY;
     if(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(params,"bms_suggestion")) &&
        (!value || value!=panel_ble_battery_suggestion(&snapshot,address)))return BLE_CMD_REVISION_CONFLICT;
+    bool changes_output=panel_power_changes_output(address,(uint16_t)value);
+    if(changes_output && panel_power_output_state(&snapshot)!=(value==1?0:1))
+        return BLE_CMD_NOT_READY;
     if(!panel_setting_allowed(&snapshot,address,(uint16_t)value)){
         panel_setting_access_t access=panel_setting_access(&snapshot,address);
         return access==PANEL_ACCESS_MODEL?BLE_CMD_PROFILE_REQUIRED:
             access==PANEL_ACCESS_EDITABLE?BLE_CMD_OUT_OF_RANGE:BLE_CMD_UNSUPPORTED;
     }
-    panel_command_t command={.type=PANEL_CMD_WRITE,.address=address,.value=(uint16_t)value};
+    panel_command_t command={.type=PANEL_CMD_WRITE,.address=address,.value=(uint16_t)value,
+        .require_opposite_output=changes_output};
     if(!panel_bus_submit_in_context(&command,context,&sequence)){
         return context==panel_bus_context_generation()?BLE_CMD_BUSY:BLE_CMD_REVISION_CONFLICT;
     }

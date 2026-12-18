@@ -42,6 +42,7 @@ static struct os_mbuf pool[2]; static unsigned allocated;
 void ble_ct_telemetry_set_snapshot(const char *,uint16_t);
 static bool ble_prov_host_acquire(void) { if(!gate)return false; assert(!held); held=true; return true; }
 static void ble_prov_host_release(void) { assert(held); held=false; }
+static bool ble_prov_link_authorized(uint16_t conn) { (void)conn; return true; }
 static bool ble_ct_is_telemetry_subscribed(void) { return subscribed; }
 static bool ble_ct_framing_enabled(void) { return framing; }
 static uint16_t ble_ct_get_conn_handle(void) { return conn; }

@@ -1,7 +1,16 @@
 #include "panel_ble_aux.h"
+#include "full_alarm_service.h"
 #include "panel_ble.h"
 #include "panel_preferences.h"
+#include "panel_health.h"
+#include "panel_energy.h"
+#include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "panel_bms_protocol.h"
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+#include "bms_gateway_codec.h"
+#include "panel_usb_mode.h"
+#endif
 #include "panel_bus.h"
 #include "panel_catalog.h"
 #include "panel_ui.h"
@@ -43,11 +52,7 @@ static bool add_optional(cJSON *object, const char *key, bool known, double valu
 static bool battery_sample(direct_bms_measurement_t *sample, uint32_t *age)
 {
     if (!direct_bms_get_snapshot(sample, age)) return false;
-    unsigned scale = sample->percent_divisor ? sample->percent_divisor : 1U;
-    return sample->voltage_10mv > 0 && sample->voltage_10mv != 327670U &&
-        sample->voltage_10mv != 655350U && sample->current_10ma != 327670 &&
-        sample->current_10ma != -327680 && sample->soc_percent <= 100U * scale &&
-        sample->soh_percent <= 100U * scale;
+    return direct_bms_pack_valid(sample);
 }
 
 uint16_t panel_ble_battery_suggestion(const panel_snapshot_t *s, uint16_t address)
@@ -55,8 +60,9 @@ uint16_t panel_ble_battery_suggestion(const panel_snapshot_t *s, uint16_t addres
     if (address != 0x4106 && address != 0x4109 && address != 0x410a) return 0;
     direct_bms_measurement_t b;
     uint32_t age;
-    if (panel_bms_protocol_get() != PANEL_BMS_CSERGY || !battery_sample(&b, &age) ||
-        age >= 5000 || b.protection) return 0;
+    if (!battery_sample(&b, &age) ||
+        !direct_bms_fresh(&b,BMS_LIMITS,age,5000U) ||
+        !direct_bms_fresh(&b,BMS_ALARMS,age,5000U) || b.warning || b.protection) return 0;
     return panel_battery_suggestion(s, address, b.charge_max_deciamp,
                                     b.charge_max_decivolt, b.discharge_min_decivolt);
 }
@@ -69,7 +75,8 @@ static const char *read_battery(const cJSON *params, cJSON *actual)
     uint32_t age = 0;
     bool known = battery_sample(&b, &age);
     unsigned count = 0;
-    if (known) for (unsigned i = 0; i < 32; ++i)
+    bool alarms=known && direct_bms_fresh(&b,BMS_ALARMS,age,5000U);
+    if (known && (b.valid_groups&BMS_CELLS)) for (unsigned i = 0; i < 32; ++i)
         if (b.cell_mv[i] > 0 && b.cell_mv[i] <= 8191) count = i + 1;
     unsigned scale = b.percent_divisor == 10 ? 10U : 1U;
     if (!add_number(actual, "protocol", panel_bms_protocol_get()) ||
@@ -79,8 +86,9 @@ static const char *read_battery(const cJSON *params, cJSON *actual)
         !add_optional(actual, "current", known, b.current_10ma / 100.0) ||
         !add_optional(actual, "soc", known, (double)b.soc_percent / scale) ||
         !add_optional(actual, "soh", known, (double)b.soh_percent / scale) ||
-        !add_optional(actual, "warning", known, b.warning) ||
-        !add_optional(actual, "protection", known, b.protection) ||
+        !add_optional(actual, "warning", alarms, b.warning) ||
+        !add_optional(actual, "protection", alarms, b.protection) ||
+        !add_number(actual, "groups",known?b.valid_groups:0) ||
         !add_number(actual, "count", count)) return "RESULT_UNAVAILABLE";
     cJSON *cells = cJSON_AddArrayToObject(actual, "cells");
     if (!cells) return "RESULT_UNAVAILABLE";
@@ -135,6 +143,89 @@ static const char *read_diagnostics(cJSON *actual)
     return ok ? NULL : "RESULT_UNAVAILABLE";
 }
 
+/* Keep each diagnostic reply small enough for the BLE v2 envelope. */
+static const char *read_quality(cJSON *actual)
+{
+    const panel_uart_diagnostics_t *u=&snapshot->uart_diagnostics;
+    const uint64_t n=(uint64_t)u->read_ok+u->read_failed;
+    bool ok=add_optional(actual,"success_pct",n!=0,n?((uint64_t)u->read_ok*1000U/n)/10.0:0) &&
+        add_optional(actual,"response_ms",u->read_ok!=0,u->response_ms) &&
+        add_number(actual,"crc",u->crc) && add_number(actual,"no_rx",u->no_rx) &&
+        add_number(actual,"ok",u->read_ok) && add_number(actual,"failed",u->read_failed) &&
+        add_number(actual,"uart_set",u->uart_reapplied) &&
+        add_number(actual,"uart_err",u->uart_reapply_failed);
+    return ok?NULL:"RESULT_UNAVAILABLE";
+}
+
+static const char *fault_result(cJSON *actual,const panel_fault_point_t *points,uint32_t context,unsigned page)
+{
+    const panel_fault_point_t *p=&points[page];
+    if(!p->present)return "NOT_READY";
+    bool ok=add_number(actual,"context",context) && add_number(actual,"event_ms",points[1].ms) &&
+        add_number(actual,"ms",p->ms) && add_number(actual,"fault",p->faults) &&
+        add_optional(actual,"battery_v",p->valid&1,p->raw[0]/10.0) &&
+        add_optional(actual,"output_v",p->valid&2,p->raw[1]/10.0) &&
+        add_optional(actual,"load_w",p->valid&4,(int16_t)p->raw[2]);
+    return ok?NULL:"RESULT_UNAVAILABLE";
+}
+
+static const char *read_health(const cJSON *params,cJSON *actual,bool fault)
+{
+    panel_health_t h;
+    if(!panel_health_read(&h))return "NOT_READY";
+    if(!fault){
+        bool ok=add_number(actual,"uptime_s",esp_timer_get_time()/1000000) &&
+            add_number(actual,"reset",esp_reset_reason()) &&
+            add_number(actual,"heap_min",esp_get_minimum_free_heap_size()) &&
+            add_number(actual,"max_block",heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) &&
+            add_number(actual,"stop",h.stop) && add_number(actual,"flow",h.flow);
+        return ok?NULL:"RESULT_UNAVAILABLE";
+    }
+    uint32_t page;
+    if(!panel_ble_read_uint(params,"page",2,&page))return "INVALID_ARGS";
+    return fault_result(actual,h.point,h.context,page);
+}
+
+static const char *read_archive(const char *action,const cJSON *params,cJSON *actual)
+{
+    panel_runtime_info_t r;
+    panel_runtime_info(&r);
+    uint32_t page;
+    bool ok;
+    if(!strcmp(action,"panel_stacks")){
+        ok=add_number(actual,"main",r.main_stack) && add_number(actual,"bridge",r.bridge_stack) &&
+            add_optional(actual,"bms",r.bms_stack!=0,r.bms_stack) && add_number(actual,"heap",r.heap) &&
+            add_number(actual,"block",r.block);
+    }else if(!strcmp(action,"panel_boot")){
+        if(!panel_ble_read_uint(params,"page",PANEL_HISTORY_BOOTS-1,&page))return "INVALID_ARGS";
+        if(page>=r.count)return "NOT_READY";
+        ok=add_number(actual,"boot",r.boot-page) && add_number(actual,"reset",r.reasons[page]);
+    }else{
+        uint32_t index;
+        panel_fault_record_t record;
+        if(!panel_ble_read_uint(params,"page",2,&page) ||
+           !panel_ble_read_uint(params,"index",PANEL_HISTORY_FAULTS-1,&index))return "INVALID_ARGS";
+        if(!panel_fault_history(index,&record))return "NOT_READY";
+        const char *err=fault_result(actual,record.point,record.context,page);
+        if(err)return err;
+        ok=add_number(actual,"boot",record.boot) && add_number(actual,"address",record.address) &&
+            add_number(actual,"profile",record.profile);
+    }
+    ok=ok && cJSON_AddBoolToObject(actual,"saved",r.durable);
+    return ok?NULL:"RESULT_UNAVAILABLE";
+}
+
+static const char *read_energy(const cJSON *params,cJSON *actual)
+{
+    uint32_t page;
+    panel_energy_day_t d;
+    if(!panel_ble_read_uint(params,"page",PANEL_ENERGY_DAYS-1,&page))return "INVALID_ARGS";
+    if(!panel_energy_get(page,&d))return "NOT_READY";
+    return add_number(actual,"day",d.day) && add_number(actual,"pv_wh",d.pv_wh) &&
+           add_number(actual,"load_wh",d.load_wh) && add_number(actual,"seconds",d.seconds)
+           ?NULL:"RESULT_UNAVAILABLE";
+}
+
 static const char *read_alarms(cJSON *actual)
 {
     static const char *const keys[] = {"fault_low", "fault_high", "warn_low", "warn_high"};
@@ -145,7 +236,8 @@ static const char *read_alarms(cJSON *actual)
         if (panel_fresh(snapshot, address)) fresh |= 1U << i;
         if (!add_number(actual, keys[i], value)) return "RESULT_UNAVAILABLE";
     }
-    bool ok = add_number(actual, "valid", valid) && add_number(actual, "fresh", fresh) &&
+    bool ok = add_number(actual, "panel_warn", full_alarm_local_active()) &&
+        add_number(actual, "valid", valid) && add_number(actual, "fresh", fresh) &&
         cJSON_AddStringToObject(actual, "model",
             panel_profile_name(panel_is_3ku(snapshot) ? PANEL_PROFILE_3KU : snapshot->config.profile_override));
     return ok ? NULL : "RESULT_UNAVAILABLE";
@@ -159,6 +251,12 @@ static const char *read_metrics(const cJSON *params, cJSON *actual)
         return "INVALID_ARGS";
     panel_ui_t view = {.page = PANEL_PAGE_DETAILS, .detail = (uint8_t)page,
                        .language_en = panel_ble_english(params)};
+    if (page == 1 && offset == 0) {
+        direct_bms_measurement_t pack;
+        uint32_t age;
+        view.have_live_soc = battery_sample(&pack, &age) &&
+            direct_bms_live_soc_tenths(&pack, age, &view.live_soc_tenths);
+    }
     panel_view_t metric_view;
     if (!panel_ui_view(&view, snapshot, &metric_view)) return "NOT_READY";
     cJSON *rows = cJSON_AddArrayToObject(actual, "rows");
@@ -179,14 +277,33 @@ static const char *read_metrics(const cJSON *params, cJSON *actual)
 
 const char *panel_ble_aux_read(const char *action, const cJSON *params, cJSON *actual)
 {
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+    if (!strcmp(action,"panel_gateway")){
+        const panel_gateway_stats_t stats=panel_usb_gateway_stats();
+        return add_number(actual,"mode",panel_usb_mode_get()) &&
+            add_number(actual,"pref",panel_usb_mode_preference()) &&
+            add_number(actual,"sync",panel_bus_bms_gateway_state()) &&
+            add_number(actual,"rx",stats.pylon_queries) && add_number(actual,"tx",stats.pylon_replies) &&
+            add_number(actual,"status",stats.management_status) &&
+            (stats.management[0]?cJSON_AddStringToObject(actual,"wire",stats.management):
+                cJSON_AddNullToObject(actual,"wire")) ? NULL : "RESULT_UNAVAILABLE";
+    }
+#endif
     if (!strcmp(action, "panel_aux")) return read_preferences(actual);
     if (!strcmp(action, "panel_battery")) return read_battery(params, actual);
+    if (!strcmp(action,"panel_stacks") || !strcmp(action,"panel_boot") || !strcmp(action,"panel_history"))
+        return read_archive(action,params,actual);
+    if (!strcmp(action,"panel_energy")) return read_energy(params,actual);
+    if (!strcmp(action,"panel_health")) return read_health(params,actual,false);
+    if (!strcmp(action,"panel_fault")) return read_health(params,actual,true);
+    bool quality = !strcmp(action,"panel_quality");
     bool diag = !strcmp(action, "panel_diag");
     bool alarms = !strcmp(action, "panel_alarms");
     bool metric = !strcmp(action, "panel_metric");
-    if (!diag && !alarms && !metric) return "UNSUPPORTED_ACTION";
+    if (!diag && !quality && !alarms && !metric) return "UNSUPPORTED_ACTION";
     snapshot = panel_ble_snapshot();
     if (!snapshot) return "NOT_READY";
+    if (quality) return read_quality(actual);
     if (diag) return read_diagnostics(actual);
     if (alarms) return read_alarms(actual);
     return read_metrics(params, actual);
@@ -260,6 +377,7 @@ static bool add_register(cJSON *object, const char *key, uint16_t address,
     uint16_t raw = 0;
     bool valid = panel_fresh(snapshot, address) && panel_value(snapshot, address, &raw) &&
         raw != 0x7fff && raw != 0x8000 && (is_signed || raw != 0xffff);
+    if (valid && address == 0x84) raw = panel_reported_soc_tenths(snapshot, raw);
     int value = is_signed ? (int16_t)raw : (int)raw;
     return add_optional(object, key, valid, (double)value / scale);
 }

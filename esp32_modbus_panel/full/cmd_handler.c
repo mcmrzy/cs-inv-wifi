@@ -43,6 +43,12 @@
 #include "telemetry.h"
 #include "cmd_handler.h"
 #include "ble_ct_cmd.h"
+#if defined(ESP_PLATFORM)
+#include "sdkconfig.h"
+#if CONFIG_PANEL_ENDPOINT_MIGRATION
+#include "panel_endpoint_migration.h"
+#endif
+#endif
 
 static const char *TAG = "CMD";
 
@@ -57,6 +63,10 @@ static const cmd_map_t s_ac_on = { "ac_on", FULL_MB_AC_POWER_INDEX, 1 };
 static const cmd_map_t s_ac_off = { "ac_off", FULL_MB_AC_POWER_INDEX, 1 };
 
 static const cmd_map_t s_cmd_map[] = {
+    { "set_modbus_battery_mode", FULL_MB_PANEL_BATTERY_MODE, 1 },
+    { "set_modbus_battery_cv_voltage", FULL_MB_PANEL_BATTERY_CV, 10 },
+    { "set_modbus_battery_float_voltage", FULL_MB_PANEL_BATTERY_FLOAT, 10 },
+    { "set_modbus_battery_low_alarm_voltage", FULL_MB_PANEL_BATTERY_LOW_ALARM, 10 },
     { "set_modbus_power_saving", FULL_MB_POWER_SAVING, 1 },
     { "set_modbus_auto_frequency", FULL_MB_AUTO_FREQUENCY, 1 },
     { "set_modbus_battery_open_alarm", FULL_MB_BATTERY_OPEN_ALARM, 1 },
@@ -735,6 +745,16 @@ static void process_cloud_command(const char *payload,unsigned int len,bool reta
         cJSON_Delete(root);
         return;
     }
+#if CONFIG_PANEL_ENDPOINT_MIGRATION
+    if(!strcmp(jcmd->valuestring,"endpoint_migration_v1")){
+        const cJSON *configuration=cJSON_GetObjectItemCaseSensitive(root,"payload");
+        const cJSON *signature=cJSON_GetObjectItemCaseSensitive(root,"signature");
+        if(!retained && cJSON_IsString(configuration) && cJSON_IsString(signature))
+            panel_endpoint_migration_accept(configuration->valuestring,signature->valuestring);
+        cJSON_Delete(root);
+        return;
+    }
+#endif
 
     /* task_id (V2 下行信封, 可选; 旧格式无 task_id 时省略) */
     cJSON *jtask = cJSON_GetObjectItemCaseSensitive(root, "task_id");

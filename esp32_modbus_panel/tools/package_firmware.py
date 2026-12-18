@@ -1,5 +1,6 @@
 """Package the validated full build. Never opens a serial port or flashes a device."""
 from pathlib import Path
+from flash_budget import measure
 import hashlib
 import json
 import shutil
@@ -25,7 +26,7 @@ for name,value in [('DIRECT_DSP_TX_PIN',1),('DIRECT_DSP_RX_PIN',0),
                    ('DIRECT_BMS_TX_PIN',21),('DIRECT_BMS_RX_PIN',20)]:
  assert re.search(r'^CONFIG_'+name+'='+str(value)+r'$',config,re.M),name
 assert re.search(r'^CONFIG_DIRECT_LCD_BL_PIN=5$',config,re.M)
-assert re.search(r'^CONFIG_PANEL_LED_BRIGHTNESS=24$',config,re.M)
+assert re.search(r'^CONFIG_PANEL_LED_BRIGHTNESS=128$',config,re.M)
 assert re.search(r'^CONFIG_MQTT_REPORT_DELETED_MESSAGES=y$',config,re.M)
 assert args['extra_esptool_args']['chip']=='esp32c3'
 assert args['flash_settings']['flash_size']=='4MB'
@@ -33,8 +34,9 @@ assert int(args['app']['offset'],0)==0x20000
 app=build/args['app']['file'];app_data=app.read_bytes()
 assert app_data[0]==0xe9 and len(app_data)<=0x1a0000
 # 0.4.11 adds the trusted CA bundle and panel cloud clients. Keep both slot
-# offsets stable for existing units and reserve at least 56 KiB in each slot.
-assert 0x1a0000-len(app_data)>=56*1024,'Release requires at least 56 KiB free per OTA slot'
+# offsets stable and enforce the same reserve as the release build.
+if not measure(build, None, 120*1024, check_display=True)['pass']:
+    raise SystemExit('Release requires at least 120 KiB free per OTA slot')
 assert app_data[48:80].split(b'\0')[0]==project['project_version'].encode('ascii')
 metadata=app_data[288:352]
 assert metadata[:6]==b'CSIV\x01\x00' and metadata[6] in (1,2,3) and metadata[7]==0

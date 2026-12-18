@@ -41,8 +41,9 @@ static void protocol(void){
     assert(!panel_mb_write(0,0x4123,2,out));
     panel_mb_stream_t s={0};panel_mb_reply_t r={0};uint8_t p[]={1,3,4,0xFF,0x9C,0,42,0,0};finish(p,7);
     assert(!feed(&s,p,3,3,0x50,2,&r));assert(feed(&s,p+3,6,3,0x50,2,&r));assert(r.values[panel_slot(0)]==0xFF9C && r.values[panel_slot(1)]==42 && r.count==2);
-    uint8_t corrupt[9];memcpy(corrupt,p,9);corrupt[4]^=1;assert(!feed(&s,corrupt,9,3,0x50,2,&r));assert(feed(&s,p,9,3,0x50,2,&r));
-    uint8_t wrong[9];memcpy(wrong,p,9);wrong[0]=2;finish(wrong,7);assert(!feed(&s,wrong,9,3,0x50,2,&r));assert(feed(&s,p,9,3,0x50,2,&r));
+    uint8_t corrupt[9];memcpy(corrupt,p,9);corrupt[4]^=1;assert(!feed(&s,corrupt,9,3,0x50,2,&r) && s.bad_crc);assert(feed(&s,p,9,3,0x50,2,&r));
+    s=(panel_mb_stream_t){0};
+    uint8_t wrong[9];memcpy(wrong,corrupt,9);wrong[0]=2;assert(!feed(&s,wrong,9,3,0x50,2,&r) && !s.bad_crc);assert(feed(&s,p,9,3,0x50,2,&r));
     uint8_t badlen[]={1,3,250,0xaa,0xbb,1,3,0xff};assert(!feed(&s,badlen,sizeof badlen,3,0x50,2,&r));assert(feed(&s,p,9,3,0x50,2,&r));
     uint8_t ack[]={1,0x10,0x41,0x23,0,1,0,0};finish(ack,6);assert(feed(&s,ack,8,0x10,0x4123,1,&r));assert(!r.exception && r.start==0x4123);
     ack[3]=0x22;finish(ack,6);assert(!feed(&s,ack,8,0x10,0x4123,1,&r));
@@ -63,7 +64,7 @@ static void catalog(void){
     s.config.profile_override=PANEL_PROFILE_2KU;assert(panel_setting_allowed(&s,0x4108,105));assert(!panel_setting_allowed(&s,0x4108,210));assert(panel_setting_allowed(&s,0x4105,100));
     s.config.profile_override=PANEL_PROFILE_12KU;assert(!panel_setting_allowed(&s,0x4100,0));assert(!panel_setting_allowed(&s,0x4106,0));assert(!panel_setting_allowed(&s,0x411F,0xFFF2));
     s.config.profile_override=PANEL_PROFILE_4KL;assert(!panel_setting_allowed(&s,0x4107,8));assert(!panel_setting_allowed(&s,0x4101,0));
-    s.config.profile_override=PANEL_PROFILE_UNKNOWN;assert(!panel_setting_allowed(&s,0x4108,240));assert(!panel_setting_allowed(&s,0x4107,0));assert(panel_setting_allowed(&s,0x4103,1));assert(panel_setting_allowed(&s,0x4123,2));
+    s.config.profile_override=PANEL_PROFILE_UNKNOWN;assert(!panel_setting_allowed(&s,0x4108,240));assert(!panel_setting_allowed(&s,0x4107,0));assert(panel_setting_allowed(&s,0x4103,1));panel_store(&s,0x58,2300,100);assert(!panel_setting_allowed(&s,0x4123,2));
     s=snap();panel_invalidate(&s,0x150);assert(!panel_setting_allowed(&s,0x410A,550));assert(!panel_setting_allowed(&s,0x4107,4));s=snap();s.now_ms=5101;assert(!panel_setting_allowed(&s,0x4123,2));s=snap();panel_store(&s,0x42,7,100);assert(!panel_setting_allowed(&s,0x4103,1));
     s=snap();assert(panel_setting_step(&s,0x4105,2,1,&n)&&n==10);assert(panel_setting_step(&s,0x4119,900,1,&n)&&n==0xFFF1);assert(panel_setting_step(&s,0x4119,0xFFF1,1,&n)&&n==0xFFF2);assert(!panel_setting_step(&s,0x4119,0xFFF2,1,&n));
     assert(!panel_setting_allowed(&s,0x4120,0xFFFF));assert(panel_setting_allowed(&s,0x4120,0xFFF1));
@@ -71,10 +72,13 @@ static void catalog(void){
     panel_setting_format(&s,0x4106,17,b,sizeof b);assert(strstr(b,"code")!=NULL);panel_setting_format(&s,0x4105,0xfff1,b,sizeof b);assert(strstr(b,"OFF")==NULL);
     assert(panel_detect_profile(0,0x10)==PANEL_PROFILE_6KU);assert(panel_detect_profile(0x10,0)==PANEL_PROFILE_6KU);assert(panel_detect_profile(0x10,0x20)==PANEL_PROFILE_UNKNOWN);assert(panel_detect_profile(0,0)==PANEL_PROFILE_UNKNOWN);
     assert(panel_detect_profile(0x0110,0)==PANEL_PROFILE_UNKNOWN);assert(panel_detect_profile(0,0x30)==PANEL_PROFILE_UNKNOWN);
+    assert(panel_detect_profile(0x0012,0x0050)==PANEL_PROFILE_3KU);
+    assert(panel_detect_profile(0x0010,0x0050)==PANEL_PROFILE_3KU);
+    assert(panel_detect_profile(0x0050,0)==PANEL_PROFILE_3KU);
     s=snap();s.now_ms=5100;assert(panel_setting_allowed(&s,0x4103,0));s.now_ms=5101;assert(!panel_setting_allowed(&s,0x4103,0));
     s=snap();s.updated_ms[panel_slot(0x42)]=0xfffffff0U;s.now_ms=20;assert(panel_setting_allowed(&s,0x4103,0));
     s=snap();s.values[panel_slot(0x150)]=0;assert(!panel_setting_allowed(&s,0x410A,564));assert(panel_setting_allowed(&s,0x4112,1));s.values[panel_slot(0x150)]=2;assert(!panel_setting_allowed(&s,0x4112,1));assert(panel_setting_allowed(&s,0x4112,0));
-    s=snap();s.values[panel_slot(0x42)]=8;assert(panel_setting_allowed(&s,0x4123,1));s.values[panel_slot(0x42)]=10;assert(!panel_setting_allowed(&s,0x4123,1));
+    s=snap();panel_store(&s,0x58,0,100);s.values[panel_slot(0x42)]=8;assert(panel_setting_allowed(&s,0x4123,1));s.values[panel_slot(0x42)]=10;assert(!panel_setting_allowed(&s,0x4123,1));
 }
 static void model_settings(void){
     panel_snapshot_t s=snap();uint16_t next;
@@ -166,7 +170,14 @@ static void six_ku_family_settings(void)
     assert(panel_setting_access(&s,0x4100)==PANEL_ACCESS_EDITABLE);
     assert(panel_setting_access(&s,0x4101)==PANEL_ACCESS_EDITABLE);
     assert(panel_setting_allowed(&s,0x4100,2) && panel_setting_allowed(&s,0x4101,1));
-    assert(panel_setting_allowed(&s,0x4123,1) && panel_setting_allowed(&s,0x4123,2));
+    assert(!panel_setting_allowed(&s,0x4123,1) && !panel_setting_allowed(&s,0x4123,2));
+    panel_store(&s,0x58,2300,s.now_ms);
+    assert(!panel_setting_allowed(&s,0x4123,1) && panel_setting_allowed(&s,0x4123,2));
+    panel_store(&s,0x42,2,s.now_ms);
+    assert(!panel_setting_allowed(&s,0x4123,1) && !panel_setting_allowed(&s,0x4123,2));
+    panel_store(&s,0x58,0,s.now_ms);
+    assert(panel_setting_allowed(&s,0x4123,1) && !panel_setting_allowed(&s,0x4123,2));
+    panel_store(&s,0x42,3,s.now_ms);
     s.config.profile_override=PANEL_PROFILE_6KU_PARALLEL;
     assert(panel_setting_allowed(&s,0x4142,24) && !panel_setting_allowed(&s,0x4142,25));
     assert(panel_setting_allowed(&s,0x4105,10) && !panel_setting_allowed(&s,0x4105,2));
@@ -201,7 +212,62 @@ static void six_ku_family_settings(void)
     panel_store(&s,0x42,3,s.now_ms);s.detected_profile=PANEL_PROFILE_3KU;
     assert(!panel_setting_allowed(&s,0x4100,2));
 }
-int main(void){protocol();catalog();model_settings();automatic_model();six_ku_family_settings();
+static void battery_suggestion_limits(void)
+{
+    const struct { panel_profile_t profile; uint16_t maximum; } cases[] = {
+        {PANEL_PROFILE_2KU,10}, {PANEL_PROFILE_3KU,10},
+        {PANEL_PROFILE_6KU_PARALLEL,12}, {PANEL_PROFILE_12KU,16}
+    };
+    for(size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+        panel_snapshot_t s=snap();
+        s.detected_profile=cases[i].profile;
+        s.config.profile_override=cases[i].profile;
+        panel_store(&s,0x42,2,s.now_ms);
+        panel_store(&s,0x150,4,s.now_ms);
+        assert(panel_battery_suggestion(&s,0x4106,2000,560,440)==cases[i].maximum);
+        assert(panel_battery_suggestion(&s,0x4106,399,560,440)==3);
+        assert(panel_battery_suggestion(&s,0x4106,99,560,440)==0);
+        assert(panel_battery_suggestion(&s,0x4106,0,560,440)==0);
+
+        panel_store(&s,0x179,6000,s.now_ms);
+        assert(panel_battery_auto_charge_limit(&s,399,560,440)==
+               (cases[i].profile==PANEL_PROFILE_3KU?3:0));
+        assert(panel_battery_auto_charge_limit(&s,699,560,440)==0);
+        assert(panel_battery_restore_charge_limit(&s,850,560,440,7,6)==
+               (cases[i].profile==PANEL_PROFILE_3KU?7:0));
+        assert(panel_battery_restore_charge_limit(&s,650,560,440,8,6)==0);
+        assert(panel_battery_restore_charge_limit(&s,850,560,440,8,5)==0);
+        assert(panel_battery_restore_charge_limit(&s,850,560,440,0,6)==0);
+        assert(panel_battery_auto_charge_limit(&s,0,560,440)==0);
+        assert(panel_battery_auto_charge_limit(&s,99,560,440)==0);
+        panel_store(&s,0x150,3,s.now_ms);
+        assert(panel_battery_auto_charge_limit(&s,399,560,440)==0);
+        assert(panel_battery_auto_custom_mode(&s));
+        panel_store(&s,0x42,3,s.now_ms);
+        assert(!panel_battery_auto_custom_mode(&s));
+        panel_store(&s,0x42,2,s.now_ms);
+        panel_store(&s,0x150,4,s.now_ms);
+        assert(!panel_battery_auto_custom_mode(&s));
+        unsigned factor=cases[i].profile==PANEL_PROFILE_2KU?1:
+                        cases[i].profile==PANEL_PROFILE_3KU?2:4;
+        panel_store(&s,0x177,145*factor,s.now_ms);
+        panel_store(&s,0x178,140*factor,s.now_ms);
+        assert(panel_battery_auto_charge_voltage(&s,0x410a,138*factor,110*factor)==0);
+        assert(panel_battery_auto_charge_voltage(&s,0x410b,138*factor,110*factor)==138*factor);
+        panel_store(&s,0x178,138*factor,s.now_ms);
+        assert(panel_battery_auto_charge_voltage(&s,0x410a,138*factor,110*factor)==138*factor);
+        assert(panel_battery_auto_charge_voltage(&s,0x410a,147*factor,110*factor)==0);
+        panel_store(&s,0x177,138*factor,s.now_ms);
+        assert(panel_battery_restore_charge_voltage(&s,0x410a,147*factor,110*factor,
+                   145*factor,138*factor)==145*factor);
+        assert(panel_battery_restore_charge_voltage(&s,0x410b,147*factor,110*factor,
+                   140*factor,138*factor)==0);
+        panel_store(&s,0x177,145*factor,s.now_ms);
+        assert(panel_battery_restore_charge_voltage(&s,0x410b,139*factor,110*factor,
+                   140*factor,138*factor)==139*factor);
+    }
+}
+int main(void){protocol();battery_suggestion_limits();catalog();model_settings();automatic_model();six_ku_family_settings();
     uint16_t value;
     assert(panel_setting_decode_readback(0x4101,5000,&value) && value==0);
     assert(panel_setting_decode_readback(0x4101,6000,&value) && value==1);

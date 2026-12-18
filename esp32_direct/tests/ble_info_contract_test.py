@@ -15,6 +15,7 @@ class BleInfoContractTests(unittest.TestCase):
         harness = r'''
 #include <stdint.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <string.h>
 #include <assert.h>
 #define BLE_GATT_ACCESS_OP_READ_CHR 1
@@ -25,6 +26,8 @@ struct ble_gatt_access_ctxt { int op; struct os_mbuf *om; };
 static const char *s_device_sn="1234567890123456";
 static const char *s_fw_version;
 static char s_session_id[33]="0123456789abcdef0123456789abcdef";
+static bool system_pairing;
+static bool ble_prov_system_pairing_enabled(void) { return system_pairing; }
 static int os_mbuf_append(struct os_mbuf *om,const void *data,uint16_t len) {
     memcpy(om->data,data,len); om->data[len]=0; om->len=len; return 0;
 }
@@ -34,8 +37,9 @@ int main(void) {
     const char *versions[]={"0.6.34-provisioning-dev","1234567890123456789012345678901"};
     for(unsigned i=0;i<2;i++) {
         s_fw_version=versions[i];
+        system_pairing=i==1;
         assert(info_access_cb(7,1,&ctxt,NULL)==0);
-        assert(om.len<=480);
+        assert(om.len<=(system_pairing?512:480));
         puts(om.data);
     }
     ctxt.op=2; assert(info_access_cb(7,1,&ctxt,NULL)==BLE_ATT_ERR_UNLIKELY);
@@ -49,13 +53,14 @@ int main(void) {
             self.compile_run(harness.replace("    if (ctxt->op", "    (void)conn_handle; (void)attr_handle; (void)arg;\n    if (ctxt->op", 1))
         lines = output.getvalue().splitlines()
         self.assertEqual(len(lines), 2)
-        for line in lines:
+        for index, line in enumerate(lines):
             info = json.loads(line)
             body = info["body"]
             self.assertEqual(info["v"], 2)
             self.assertEqual(body["device_sn"], "1234567890123456")
             self.assertEqual(body["proto_version"], 2)
             self.assertTrue(body["bound"])
+            self.assertEqual("system_pin_pairing_v1" in body["capabilities"], index == 1)
             self.assertEqual(body["max_message_bytes"], 512)
             self.assertNotIn("TBD_GATE", line)
             self.assertNotIn("system_controller", body.get("supported_upgrade_modules", []))

@@ -68,6 +68,29 @@ typedef struct {
     int16_t inverter_temp_tenths;
 } direct_dsp_measurement_t;
 
+enum { PYLON_WAIT, PYLON_SILENT, PYLON_RX, PYLON_CHECK, PYLON_RTN, PYLON_FORMAT, PYLON_OK };
+typedef struct {
+    uint8_t selector, status, detail, tag, count;
+    bool partial, module_header;
+    char head[21]; /* First 20 ASCII hex digits after SOI, never control data. */
+} direct_pylon_trace_t;
+
+/* JBD UP Modbus A14 p.5, live input 0x1028. Not the history event
+ * status, nor a field in the DD A5 General V4 protocol. */
+enum { JBD_A14_SLEEP=0, JBD_A14_SELF_TEST=1, JBD_A14_RUNNING=2,
+       JBD_A14_UPDATING=3, JBD_A14_SLEEP_PENDING=4 };
+/* Local diagnostics only. 1..11 are FC04 exception codes, 0 = not tried. */
+enum { JBD_READ_OK=12, JBD_READ_TIMEOUT, JBD_READ_CRC, JBD_READ_IO, JBD_READ_LATE, JBD_READ_FRAME };
+typedef struct {
+    uint16_t demand[4], state, run, run_check;
+    uint8_t block, limits, status, range; /* FC04 registers ending at 1039 */
+    uint16_t version[5]; /* FC04 1051..1055, diagnostic only */
+    uint8_t version_result;
+    uint8_t member_addr, member_result;
+    uint16_t member_run;
+    char model[32]; /* JBD General V4 read 05, local identification only */
+} direct_jbd_trace_t;
+
 typedef struct {
     uint8_t address;
     int32_t current_10ma;
@@ -83,7 +106,60 @@ typedef struct {
     /* Optional pack limits, available only when the battery protocol supplies
      * all three values. Zero means no limits were acquired. */
     uint16_t charge_max_deciamp, charge_max_decivolt, discharge_min_decivolt;
+    /* Independent positive grants. Only protocols with explicit management
+     * data populate these fields. The two currents are Pylon wire words. */
+    uint16_t gateway_charge, gateway_discharge;
+    uint8_t gateway_permits;
+    /* Acquisition evidence is not part of the serialized BMS wire format. */
+    uint8_t valid_groups;
+    bool gateway_alarm_words; /* warning/protection already mapped to Pylon 0x62. */
+    uint32_t pack_ms, alarms_ms, limits_ms, cells_ms;
+    /* Single-pack 0x61 data shares the validated pack timestamp.
+     * Temperatures in 0.1 K, indexed by cell/MOS/PCB and mean/high/low.
+     * Zero means unavailable, including after a failed acquisition. */
+    uint16_t gateway_cycles;
+    uint16_t gateway_cell_max_mv, gateway_cell_min_mv; /* pack summary, never cell indices */
+    uint16_t gateway_temp_dk[3][3];
+    bool gateway_pack_info;
+    /* Pylon V3.5 raw mV for display. Control continues to use voltage_10mv.
+     * 61 is a group average, 42 is one module. Zero means unavailable. */
+    uint16_t pylon_system_mv, module_mv;
+    uint16_t pylon_max_cycles;
+    uint8_t pylon_min_soh;
+    direct_pylon_trace_t pylon_42;
+    uint16_t pylon_raw_charge, pylon_raw_discharge;
+    uint8_t pylon_raw_flags; /* Only meaningful with fresh Pylon BMS_LIMITS. */
+    direct_jbd_trace_t jbd;
 } direct_bms_measurement_t;
+enum { BMS_PACK=1, BMS_ALARMS=2, BMS_LIMITS=4, BMS_CELLS=8 };
+
+static inline bool direct_bms_pack_valid(const direct_bms_measurement_t *b)
+{
+    unsigned scale=b->percent_divisor?b->percent_divisor:1U;
+    /* Do not promote decoded unavailable-register sentinels to pack data. */
+    return b->voltage_10mv>0 && b->voltage_10mv!=327670U && b->voltage_10mv!=655350U &&
+        b->current_10ma!=327670 && b->current_10ma!=-327680 &&
+        b->soc_percent<=100U*scale && b->soh_percent<=100U*scale;
+}
+
+static inline bool direct_bms_fresh(const direct_bms_measurement_t *b,unsigned group,
+                                    uint32_t age,uint32_t ttl)
+{
+    uint32_t stamp=group==BMS_ALARMS?b->alarms_ms:group==BMS_LIMITS?b->limits_ms:
+                   group==BMS_CELLS?b->cells_ms:b->pack_ms;
+    return (b->valid_groups & group) && age<ttl && b->pack_ms+age-stamp<ttl;
+}
+
+
+/* Physical pack SOC for display. A measured zero is valid. */
+static inline bool direct_bms_live_soc_tenths(const direct_bms_measurement_t *b,
+                                              uint32_t age_ms,uint16_t *out)
+{
+    if(!direct_bms_fresh(b,BMS_PACK,age_ms,5000U) || !direct_bms_pack_valid(b) ||
+       (b->percent_divisor>1 && b->percent_divisor!=10))return false;
+    *out=b->percent_divisor==10?b->soc_percent:(uint16_t)(10U*b->soc_percent);
+    return true;
+}
 
 static inline uint16_t direct_bms_percent(const direct_bms_measurement_t *m,
                                           uint16_t raw)
@@ -114,6 +190,7 @@ typedef struct {
     uint8_t bytes[DIRECT_BMS_SUMMARY_SIZE];
     uint64_t received_ms;
     bool acquired;
+    uint8_t layout; /* Zero-initialized CMD08/BBJ or panel layout 1. */
 } direct_bms_summary_t;
 
 /* A complete CRC-valid 0x01 reply only; leave out unchanged on failure.

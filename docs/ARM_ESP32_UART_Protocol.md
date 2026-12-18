@@ -198,7 +198,7 @@ uint8_t calc_xor(uint8_t cmd, uint16_t len, const uint8_t* data) {
 {
     "topic": "data/ac",
     "payload": "{\"voltage\":220.5,\"current\":8.52}",
-    "sn": "H1CNA0013500001O"
+    "sn": "H1CNA00135000014"
 }
 ```
 
@@ -311,15 +311,15 @@ uint8_t calc_xor(uint8_t cmd, uint16_t len, const uint8_t* data) {
 **方向**: ARM → ESP32  
 **DATA 内容**: ASCII 字符串，16 字符（CS-SN-STD-001 V1.1）
 
-**完整帧示例**（设置 SN 为 `H1CNA0013500001O`）：
+**完整帧示例**（设置 SN 为 `H1CNA00135000014`）：
 
 ```
 ┌────────┬────────┬────────┬────────┬──────────────────────────────────┬────────┐
 │ HEADER │  CMD   │ LEN_H  │ LEN_L  │        DATA (16字节)              │  XOR   │
-│  0xAA  │  0x08  │  0x00  │  0x10  │ H 1 C N A 0 0 1 3 5 0 0 0 0 0 1 O │ 0xXX   │
+│  0xAA  │  0x08  │  0x00  │  0x10  │ H 1 C N A 0 0 1 3 5 0 0 0 0 0 1 4 │ 0xB5   │
 └────────┴────────┴────────┴────────┴──────────────────────────────────┴────────┘
 
-十六进制: AA 08 00 10 48 31 43 4E 41 30 30 31 33 35 30 30 30 30 30 31 4F [XOR]
+十六进制: AA 08 00 10 48 31 43 4E 41 30 30 31 33 35 30 30 30 30 30 31 34 B5
 ```
 
 **SN 格式规范 (CS-SN-STD-001 V1.1)**:
@@ -327,13 +327,15 @@ uint8_t calc_xor(uint8_t cmd, uint16_t len, const uint8_t* data) {
 ```
 MM-CC-PPPP-YW-SSSSS-C
 │  │  │    │  │     │
-│  │  │    │  │     └─ 校验位 (CRC-16-CCITT)
+│  │  │    │  │     └─ 校验位
 │  │  │    │  └─────── 序列号 (5位数字)
 │  │  │    └────────── 年月码 (年码1位 + 月码1位)
-│  │  └─────────────── 产品型号 (4位)
-│  └────────────────── 客户代码 (2位)
+│  │  └─────────────── 客户码 (等级 1 位 + 客户流水 3 位)
+│  └────────────────── 国家或地区码 (2位)
 └──────────────────── 制造商代码 (2位)
 ```
+
+校验位按前 15 个 ASCII 字符计算 CRC-16/MODBUS。取低 8 位对 36 取模，再按 `0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ` 映射成一位字符。示例前缀 `H1CNA0013500001` 的 CRC 为 `0xF170`，低字节 `0x70` 对 36 取模得 `4`。
 
 **说明**:
 - ESP32 会校验 SN 格式，无效 SN 返回 NACK
@@ -601,7 +603,7 @@ ARM 通过 CMD_PUBLISH 上报数据，ESP32 透传到 MQTT。以下是各主题�
 
 ```json
 {
-    "sn": "H1CNA0013500001O",
+    "sn": "H1CNA00135000014",
     "model": "CS-I10-6k2",
     "manufacturer": "辰烁科技",
     "firmware_arm": "V1.2.3.20240510",
@@ -998,7 +1000,7 @@ void publish_ac_data(void (*send_byte)(uint8_t)) {
     // 构造完整 JSON
     char json[256];
     snprintf(json, sizeof(json),
-        "{\"topic\":\"data/ac\",\"payload\":\"%s\",\"sn\":\"H1CNA0013500001O\"}",
+        "{\"topic\":\"data/ac\",\"payload\":\"%s\",\"sn\":\"H1CNA00135000014\"}",
         payload);
     
     send_frame(CMD_PUBLISH, (const uint8_t*)json, strlen(json), send_byte);
@@ -1053,7 +1055,7 @@ def send_frame(ser, cmd, data):
     ser.write(frame)
 
 # 示例：发布数据
-def publish_data(ser, topic, payload_dict, sn="H1CNA0013500001O"):
+def publish_data(ser, topic, payload_dict, sn="H1CNA00135000014"):
     payload_str = json.dumps(payload_dict, ensure_ascii=False)
     obj = {"topic": topic, "payload": payload_str, "sn": sn}
     data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
@@ -1253,6 +1255,6 @@ ESP32 会自动订阅和发布以下主题：
 | `cs_inv/{sn}/ota/cmd` | 云端 → ESP32 | OTA 升级命令 |
 | `cs_inv/{sn}/ota/status` | ESP32 → 云端 | OTA 升级状态 |
 
-其中 `{sn}` 为设备序列号，如 `H1CNA0013500001O`。
+其中 `{sn}` 为设备序列号，如 `H1CNA00135000014`。
 
 > **注意**: `status` 主题由 ESP32 自动生成，ARM 无需上报。包含 `online`、`rssi`、`ip` 字段。

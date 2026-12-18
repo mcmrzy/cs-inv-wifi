@@ -534,8 +534,7 @@ static OtaResult validate_manifest_cheap(const OtaManifest* manifest)
     }
     /* 本地开发时允许 HTTP + 无签名（生产环境应强制 HTTPS + 签名） */
     if (manifest->source == OTA_SOURCE_MQTT && manifest->url[0]) {
-        if (strncmp(manifest->url, "https://", 8) != 0 &&
-            strncmp(manifest->url, "http://", 7) != 0) {
+        if (!ota_download_url_supported(manifest->url)) {
             return OTA_RESULT_TLS_REQUIRED;
         }
     }

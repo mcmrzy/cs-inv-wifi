@@ -91,7 +91,7 @@ def execute(job,command):
  if hashlib.sha256(data).hexdigest()!=info['sha256']:raise RuntimeError('固件文件发生变化')
  staged=backup/'selected_firmware.bin';staged.write_bytes(data)
  print(f"BIN {info['kind']} offset={hex(info['offset'])} bytes={info['bytes']} baud={baud}",flush=True)
- with transport.flash_transport(job['port'],baud,job.get('expected_mac'),command) as run:
+ with transport.flash_transport(job['port'],baud,job.get('expected_mac'),command,progress=job.get('flash_progress')) as run:
   return execute_validated(job,info,expected,backup,staged,baud,run)
 
 def execute_validated(job,info,expected,backup,staged,baud,command):

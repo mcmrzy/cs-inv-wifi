@@ -1,4 +1,5 @@
 #include "panel_firmware_catalog.h"
+#include "panel_servers.h"
 #include "mqtt_handler.h"
 #include "cJSON.h"
 #include "esp_timer.h"
@@ -80,6 +81,12 @@ static bool number(cJSON *root,const char *key,uint32_t *out)
        v->valuedouble>UINT32_MAX || floor(v->valuedouble)!=v->valuedouble)return false;
     *out=(uint32_t)v->valuedouble;return true;
 }
+static bool download_url(cJSON *firmware,char *url,size_t size)
+{
+    if(text(firmware,"file_url_http",url,size,true) &&
+        !strncmp(url,"http://",7) && ota_download_url_supported(url) && panel_servers_allow_ota(url))return true;
+    return text(firmware,"file_url",url,size,false) && ota_download_url_supported(url) && panel_servers_allow_ota(url);
+}
 static bool hash_valid(const char *hash)
 {
     if(strlen(hash)!=64)return false;
@@ -115,7 +122,7 @@ bool panel_firmware_catalog_receive(const uint8_t *payload,size_t length,bool re
             text(f,"target_chip",view.target,sizeof(view.target),false)&&!strcmp(view.target,"esp") &&
             text(f,"model",manifest.model,sizeof(manifest.model),false) &&
             text(f,"hardware",manifest.hardware,sizeof(manifest.hardware),true) &&
-            text(f,"file_url",manifest.url,sizeof(manifest.url),false)&&!strncmp(manifest.url,"https://",8) &&
+            download_url(f,manifest.url,sizeof(manifest.url)) &&
             text(f,"file_sha256",manifest.sha256,sizeof(manifest.sha256),false)&&hash_valid(manifest.sha256) &&
             text(f,"release_signature",manifest.signature,sizeof(manifest.signature),true) &&
             text(f,"changelog",view.changelog,sizeof(view.changelog),true) &&
@@ -145,6 +152,11 @@ OtaResult panel_firmware_catalog_start(void)
     else if(!connected)result=OTA_RESULT_HTTP_ERROR;
     else if(view.state==PANEL_CATALOG_READY && clock_ms()-received_ms>=MANIFEST_AGE_MS){state(PANEL_CATALOG_TIMEOUT);result=OTA_RESULT_TIMEOUT;}
     else if(view.state==PANEL_CATALOG_READY && !view.current_version && clock_ms()-received_ms<MANIFEST_AGE_MS){
+#if !PANEL_OTA_BENCH
+        /* Keep older entries browsable while signed releases are rolled out. */
+        if(!manifest.signature[0]){unlock();return OTA_RESULT_SIGNATURE_REQUIRED;}
+        if(!manifest.security_version){unlock();return OTA_RESULT_SIGNATURE_INVALID;}
+#endif
         started=true;
         /* Lock protects the current manifest from replacement while OTA copies
          * it. Its observer cannot re-enter the catalog (source is LOCAL). */

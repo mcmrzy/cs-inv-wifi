@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TN 换 IPS 屏幕 | CS_INV_WIFI 固件改动</title>
+  <style>
+    :root { color-scheme: light; --ink: #162b38; --muted: #49616e; --accent: #00635d; --border: #cbd9df; --paper: #fff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--ink); background: #f1f6f7; font: 16px/1.7 system-ui, "Microsoft YaHei", sans-serif; }
+    .wrap { width: min(100% - 2rem, 980px); margin-inline: auto; }
+    header { padding: 2.8rem 0 2.3rem; background: #12383e; color: white; }
+    h1, h2, h3 { line-height: 1.25; }
+    h1 { margin: .3rem 0 .85rem; font-size: clamp(2rem, 5vw, 3.25rem); }
+    h2 { margin: 0 0 1rem; font-size: 1.5rem; }
+    h3 { margin: 1.45rem 0 .5rem; font-size: 1.12rem; }
+    p { margin: .6rem 0 .85rem; }
+    header p { max-width: 58rem; }
+    header .meta { margin: 0; color: #c4e3df; font-size: .89rem; }
+    nav { display: flex; flex-wrap: wrap; gap: .4rem 1.3rem; padding: .9rem 0; }
+    a { color: var(--accent); text-underline-offset: .18em; }
+    a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+    section { margin: 0 0 1rem; padding: clamp(1rem, 3vw, 1.75rem); border: 1px solid var(--border); border-radius: .75rem; background: var(--paper); }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    caption { text-align: left; margin-bottom: .5rem; font-weight: 650; }
+    th, td { padding: .65rem .7rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+    thead { background: #e9f3f1; }
+    tbody th { font-weight: 600; }
+    .table { overflow-x: auto; margin: 1rem 0; }
+    .table:focus-visible { outline: 2px solid var(--accent); }
+    .compare { min-width: 36rem; }
+    .source { color: var(--muted); font-size: .92rem; }
+    .note { padding: .65rem .9rem; border-left: 3px solid var(--accent); background: #eff8f6; }
+    code, pre { font-family: "Cascadia Mono", Consolas, monospace; font-size: .91em; }
+    code { overflow-wrap: anywhere; }
+    pre { margin: .7rem 0; padding: .9rem; overflow: auto; background: #eaf1f4; border-radius: .4rem; }
+    summary { cursor: pointer; color: var(--accent); font-weight: 650; }
+    ol, ul { padding-left: 1.45rem; }
+    li + li { margin-top: .4rem; }
+    footer { padding: .35rem 0 1.8rem; color: var(--muted); font-size: .875rem; }
+    @media print {
+      body, header, section { background: white; color: black; }
+      header { padding: 0; }
+      header .meta { color: #333; }
+      .wrap { width: 100%; }
+      nav { display: none; }
+      section { border: 0; padding: .5rem 0; }
+      tr, pre { break-inside: avoid; }
+      thead { display: table-header-group; }
+      .compare { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <p class="meta">CS_INV_WIFI · 显示驱动 · 2026-11-23</p>
+      <h1>TN 换 IPS 屏幕的固件改动</h1>
+      <p>从 <strong>SP-TFT028F276 TN</strong> 换到 <strong>T280C7-C12-26 IPS</strong>，核心改动是替换 ST7789P3 的电源和 Gamma 参数、默认发送 <code>INVON</code>，并为 CS 接地的板子默认启用复位优先的 SPI Mode 3。两块屏的模组分辨率都是 240 × 320，固件按 320 × 240 横屏、RGB565 刷新。</p>
+    </div>
+  </header>
+  <main class="wrap">
+    <nav aria-label="目录">
+      <a href="#files">改了哪些文件</a>
+      <a href="#registers">寄存器对照</a>
+      <a href="#startup">启动与恢复</a>
+      <a href="#boards">两款板子的配置</a>
+      <a href="#evidence">验证与证据</a>
+    </nav>
+    <section id="files">
+      <h2>改了哪些文件</h2>
+      <p>直连版的换屏提交是 2026-11-10 的 <code>f573ecf</code>。下表列出该提交的全部 7 个文件。Modbus 全功能版的显示驱动随 2026-11-12 的 <code>2d6fd06</code> 加入当前分支。</p>
+      <div class="table" tabindex="0" role="region" aria-label="直连版换屏提交文件">
+        <table>
+          <thead><tr><th scope="col">直连版文件</th><th scope="col">改动</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><a href="../esp32_direct/main/direct/direct_panel.c"><code>main/direct/direct_panel.c</code></a></th><td><code>panel_register_init()</code> 把原来使用芯片复位默认模拟参数的分支，改为写入 IPS 例程参数。该分支在退出休眠前设置电源、Gamma 和反转。</td></tr>
+            <tr><th scope="row"><a href="../esp32_direct/main/Kconfig.projbuild"><code>main/Kconfig.projbuild</code></a></th><td>沿用 <code>DIRECT_LCD_MINIMAL_INIT</code> 这个开关名，启用时改为选 IPS 参数。新增启动模式选择，四线 SPI 且 CS 接地时默认选 <code>DIRECT_LCD_NOCS_BOOT</code>，其余默认标准启动。</td></tr>
+            <tr><th scope="row"><a href="../esp32_direct/main/direct/direct_panel_runtime.inc"><code>main/direct/direct_panel_runtime.inc</code></a></th><td>正常页面和屏幕恢复均使用所选初始化分支的反转设置。LCD 测试 A 关闭反转，B 开启反转，退出后恢复正常设置。</td></tr>
+            <tr><th scope="row"><a href="../esp32_direct/tests/lcd_reset_phase_test.py"><code>tests/lcd_reset_phase_test.py</code></a><br><a href="../esp32_direct/tests/lcd_recovery_test.py"><code>tests/lcd_recovery_test.py</code></a></th><td>主机测试增加 RGB 横屏、<code>INVON</code>、退睡前 VCOM 和 Gamma 检查，并更新恢复后的反转状态断言。</td></tr>
+            <tr><th scope="row"><a href="../esp32_direct/README.md"><code>README.md</code></a><br><a href="../esp32_direct/docs/T280C7-C12-26_IPS.md"><code>docs/T280C7-C12-26_IPS.md</code></a></th><td>更新默认构建说明并记录 12 针 FPC、初始化值和接线。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note"><code>esp32_direct/sdkconfig.defaults</code> 在提交前就设了 <code>CONFIG_DIRECT_LCD_MINIMAL_INIT=y</code>，因此旧构建默认进入“芯片复位默认参数”分支。提交改变了该分支的含义，同时保留了可选的旧 ARM 参数表。<a href="../esp32_direct/sdkconfig.defaults">直连版默认配置</a></p>
+    </section>
+    <section id="registers">
+      <h2>寄存器对照</h2>
+      <p>下表按三套初始化逻辑对照。旧固件的默认分支依赖复位值，可选的旧 ARM 分支显式写入电源和 Gamma 参数。</p>
+      <div class="table" tabindex="0" role="region" aria-label="TN 与 IPS 寄存器对照">
+        <table class="compare">
+          <thead><tr><th scope="col">命令或配置</th><th scope="col">切换前默认</th><th scope="col">旧 ARM 参数表</th><th scope="col">IPS 参数表</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>0x11</code> SLPOUT</th><td colspan="2">先退睡，等 120 ms，再写分支参数</td><td>先写分支参数及 <code>INVON</code>，再退睡并等 120 ms</td></tr>
+            <tr><th scope="row"><code>0xB7</code> GCTRL</th><td>芯片复位值</td><td><code>65</code></td><td><strong><code>55</code></strong></td></tr>
+            <tr><th scope="row"><code>0xBB</code> VCOMS</th><td>芯片复位值</td><td><code>1D</code></td><td><strong><code>1A</code></strong></td></tr>
+            <tr><th scope="row"><code>0xC3</code> VRHS</th><td>芯片复位值</td><td><code>13</code></td><td><strong><code>19</code></strong></td></tr>
+            <tr><th scope="row"><code>0x35</code> TEON、<code>0xC4</code> VDVS</th><td>未写入</td><td>分别写入 <code>00</code>、<code>20</code></td><td>未写入</td></tr>
+            <tr><th scope="row"><code>0xE0 / 0xE1</code> Gamma</th><td>芯片复位值</td><td>旧 ARM 曲线</td><td>IPS 例程曲线，各 14 字节</td></tr>
+            <tr><th scope="row">显示反转</th><td colspan="2"><code>0x20</code> INVOFF</td><td><strong><code>0x21</code> INVON</strong></td></tr>
+            <tr><th scope="row">方向与像素格式</th><td colspan="3"><code>36 70</code> 选 RGB 横屏，<code>3A 55</code> 选 RGB565，<code>B0 00 F0</code> 选显存大端字节序</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <details>
+        <summary>查看 IPS 分支完整写入序列</summary>
+        <pre><code>01  [等待 150 ms]  →  28
+B2 0C 0C 00 33 33    36 70    3A 55    B0 00 F0
+B7 55    BB 1A    C0 2C    C2 01    C3 19    C6 0F
+D0 A4 A1    D6 A1
+E0 F0 03 09 0B 0A 16 2B 33 41 38 14 14 29 2F
+E1 F0 04 06 09 08 04 2B 32 41 36 12 12 2A 30
+21  →  11  [等待 120 ms]  →  13</code></pre>
+        <p>固件采用完整的 <code>D0 A4 A1</code>。供应商例程用 <code>MADCTL=00</code> 和固定竖屏窗口，固件用 <code>MADCTL=70</code> 横屏，并根据刷新区域发送 <code>2A / 2B / 2C</code> 来定位写入。 <a href="../esp32_direct/docs/TFT-2.8CTC-IPS-ST7789P3-初始化(1).c">供应商初始化例程</a></p>
+      </details>
+    </section>
+    <section id="startup">
+      <h2>启动、刷新与恢复</h2>
+      <ol>
+        <li><strong>先拉低复位。</strong> 应用入口调用 <code>direct_panel_prepare_boot()</code>。复位拉低后将 SCL 置高，硬件 SPI 以 Mode 3 运行，外部已拉低的 CS 由硬件保持。<code>direct_lcd_spi_mode()</code> 在标准启动模式下返回 Mode 0。</li>
+        <li><strong>让 SPI 在复位期间生效。</strong> 驱动保持复位低至少 20 ms，在释放前发一笔 <code>0x00</code>，使 ESP-IDF 在首笔事务应用 SPI 配置。释放后等 150 ms，再发送首条有效命令 <code>SWRESET</code>。20、150、150、120 ms 合计 440 ms，另外还有传输及绘制时间。</li>
+        <li><strong>写完显示数据后开屏。</strong> 寄存器初始化先发 <code>DISPOFF</code>，随后清黑。直连版先写完整启动背景再发 <code>DISPON</code>。Modbus 全功能版在 LVGL 启动画面刷新成功后发 <code>DISPON</code>。两套代码均使用 16 行的 RGB565 缓冲区，满宽为 10,240 字节。</li>
+        <li><strong>运行期由显示任务处理恢复。</strong> 正常启动时，应用入口先初始化 SPI 和 LCD，随后由显示任务绘制、处理 LCD A/B 测试并执行恢复。恢复重新初始化屏幕、清屏，恢复反转状态并要求完整重绘。SPI 错误计数和首帧标志通过原子变量供启动检查读取。</li>
+      </ol>
+      <p class="source">Mode 3 复位期间预发事务的代码在换屏前已存在，本次是把它纳入默认启动路径。<a href="../esp32_direct/main/direct/direct_lcd_codec.h">SPI 模式映射</a> · <a href="../esp32_direct/main/direct/direct_panel.c">直连驱动</a> · <a href="../esp32_direct/main/direct/direct_splash.c">直连启动背景</a> · <a href="../esp32_modbus_panel/full/full_panel_runtime.inc">Modbus 显示任务</a></p>
+    </section>
+    <section id="boards">
+      <h2>两款板子的配置</h2>
+      <p>两套固件各有一份 <code>direct_panel.c</code>，复用 SPI 编码和 Kconfig 定义。请按固件目录查驱动，并按板卡查 GPIO。</p>
+      <div class="table" tabindex="0" role="region" aria-label="两款板子的显示配置">
+        <table class="compare">
+          <thead><tr><th scope="col">项目</th><th scope="col">L10 直连</th><th scope="col">Modbus 全功能版</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">驱动</th><td><a href="../esp32_direct/main/direct/direct_panel.c"><code>esp32_direct/main/direct/direct_panel.c</code></a></td><td><a href="../esp32_modbus_panel/full/direct_panel.c"><code>esp32_modbus_panel/full/direct_panel.c</code></a></td></tr>
+            <tr><th scope="row">Kconfig 默认值来源</th><td><a href="../esp32_direct/sdkconfig.defaults"><code>esp32_direct/sdkconfig.defaults</code></a></td><td><a href="../esp32_modbus_panel/full/sdkconfig.defaults"><code>esp32_modbus_panel/full/sdkconfig.defaults</code></a></td></tr>
+            <tr><th scope="row">SCK / MOSI / D/C / RESET</th><td>GPIO6 / 7 / 9 / 10</td><td>GPIO6 / 7 / 8 / 4</td></tr>
+            <tr><th scope="row">CS / 背光</th><td>CS 接地，背光由外部驱动</td><td>CS 接地，GPIO5 控制背光驱动级</td></tr>
+            <tr><th scope="row">默认硬件 SPI</th><td>Mode 3，配置 40 MHz</td><td>Mode 3，配置 40 MHz</td></tr>
+            <tr><th scope="row">关闭 IPS 选项后的行为</th><td>走旧 ARM 电源和 Gamma 表，默认 <code>INVOFF</code></td><td>走旧 ARM 电源和 Gamma 表，分支结尾及运行期仍默认 <code>INVON</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">当前 <code>esp32_modbus_panel</code> 的默认构建入口指向 <code>full/component.cmake</code>，编译 <code>full/direct_panel.c</code> 和 <code>full/panel_lvgl.c</code>。历史 <code>main/panel_lcd.c</code> 仍有旧参数表和 <code>INVOFF</code>，查看默认全功能版时应从 <code>full/</code> 路径入手。<a href="../esp32_modbus_panel/CMakeLists.txt">顶层构建入口</a> · <a href="../esp32_modbus_panel/main/CMakeLists.txt">组件入口</a> · <a href="../esp32_modbus_panel/full/component.cmake">实际编译清单</a></p>
+      <p>旧 TN 是 14 针排线，新 IPS 是 12 针排线。IPS 端的 <code>RESX / SDA / SCL / CSX / DCX</code> 依次是第 2、3、4、5、6 针，第 7 针 TE 当前未使用。转接按信号和模组脚位对应。<a href="../esp32_direct/docs/T280C7-C12-26_IPS.md">IPS 完整脚位</a> · <a href="ESP32C3_MODBUS_PANEL_PINOUT_20261028.md">Modbus 板引脚表</a></p>
+    </section>
+    <section id="evidence">
+      <h2>验证与证据</h2>
+      <ul>
+        <li>仓库的 IPS 接线记录写明，实机已确认 <code>INVON</code> 能修正反色。记录仍将显示观感和亮度列为待上板验证。<a href="../esp32_direct/docs/T280C7-C12-26_IPS.md">实机记录</a></li>
+        <li>主机测试覆盖复位过程中 Mode 3 生效、退睡前写 VCOM 和 Gamma，以及屏幕恢复后重绘。本次核对了测试源码，当前环境缺少可执行的主机 C 编译器，相关用例未能完成运行。也未重新编译固件或进行实机测试。<a href="../esp32_direct/tests/lcd_reset_phase_test.py">复位时序测试</a> · <a href="../esp32_direct/tests/lcd_recovery_test.py">恢复测试</a></li>
+      </ul>
+      <h3>从 Git 复查原始差异</h3>
+      <pre><code>git show --stat f573ecf
+git diff f573ecf^ f573ecf -- esp32_direct/main/Kconfig.projbuild \
+  esp32_direct/main/direct/direct_panel.c \
+  esp32_direct/main/direct/direct_panel_runtime.inc
+git show 2d6fd06:esp32_modbus_panel/full/direct_panel.c</code></pre>
+    </section>
+  </main>
+  <footer class="wrap">文档以 <code>f573ecf^ → f573ecf</code> 为直连版迁移边界，并核对了当前工作区的 Modbus 全功能版构建入口和显示代码。</footer>
+</body>
+</html>

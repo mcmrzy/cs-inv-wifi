@@ -352,7 +352,12 @@ static void report_service_result(const MqttOtaCommand *command, OtaResult resul
         return;
     }
     send_ota_ack(command->task_id, false, code);
-    publish_failure(command->task_id, command->target, command->version, code, code);
+    const char *message=code;
+#ifdef PANEL_CVTE_OTA
+    if(result==OTA_RESULT_INVALID_TARGET && !strcmp(command->target,"dsp"))
+        message="INVALID_TARGET: check signed CVTE DSP BIN, model and target version";
+#endif
+    publish_failure(command->task_id, command->target, command->version, code, message);
 }
 
 static void handle_start(const MqttOtaCommand *command)

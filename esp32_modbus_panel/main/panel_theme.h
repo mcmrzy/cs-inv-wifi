@@ -10,7 +10,7 @@ typedef struct {
 static inline panel_theme_t panel_theme(bool light)
 {
     if(light)return (panel_theme_t){
-        .background=PANEL_RGB(247,246,240),.surface=PANEL_RGB(255,254,249),
+        .background=PANEL_RGB(255,255,255),.surface=PANEL_RGB(255,255,255),
         .selected=PANEL_RGB(220,237,226),.text=PANEL_RGB(32,38,34),
         .muted=PANEL_RGB(82,93,86),.line=PANEL_RGB(210,217,208),
         .accent=PANEL_RGB(24,100,74),.warning=PANEL_RGB(133,77,25),

@@ -14,6 +14,10 @@ void direct_panel_init(void);
 bool direct_panel_software_healthy(void);
 /* Main-loop observer: reports stalled UI/SPI without allocating another task. */
 void direct_panel_diagnostic_tick(void);
+#ifdef PANEL_USB_RTU
+/* Called only from the key scanner, before a possibly full UI queue. */
+void direct_panel_stalled_key(uint8_t key,uint32_t timestamp);
+#endif
 
 /* Borrow the panel's 320x16 RGB565 scratch band. Only the panel task may use
  * it: the boot splash finishes before normal UI rendering starts. */

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 typedef enum {
     PANEL_SOUND_NONE=0, PANEL_SOUND_BOOT, PANEL_SOUND_KEY,
@@ -13,3 +14,7 @@ typedef enum {
 void panel_sound_play(panel_sound_effect_t effect);
 /* Physical press edges only: BACK=1, ENTER=2, directions=3..6. */
 void panel_sound_key(uint8_t key);
+/* Only LEFT/RIGHT on the volume row replace the normal click with a
+ * one-shot sample. No preview writes or changes the saved master mute. */
+void panel_sound_volume_row(bool selected);
+void panel_sound_preview(uint8_t percent);

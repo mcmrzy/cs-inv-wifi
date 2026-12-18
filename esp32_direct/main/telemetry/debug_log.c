@@ -23,6 +23,9 @@
 #include "telemetry.h"
 #include "debug_log.h"
 #include "debug_log_ring.h"
+#ifdef PANEL_BMS_GATEWAY_TEST
+#include "panel_usb_mode.h"
+#endif
 
 /* 单行上限 (超长截断; ESP-IDF 默认日志行远短于此) */
 #define DEBUG_LOG_LINE_MAX   256
@@ -55,12 +58,15 @@ static int debug_log_vprintf(const char *fmt, va_list ap)
     n = vsnprintf(line, sizeof(line), fmt, ap_copy);
     va_end(ap_copy);
 
-    if (n > 0 && !s_publishing) {
-        size_t len = ((size_t)n < sizeof(line)) ? (size_t)n : sizeof(line) - 1;
+    const size_t len = n <= 0 ? 0 : (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+    if (len && !s_publishing) {
         portENTER_CRITICAL(&s_lock);
         debug_log_ring_append(&s_ring, line, len);
         portEXIT_CRITICAL(&s_lock);
     }
+#ifdef PANEL_BMS_GATEWAY_TEST
+    if (len) panel_usb_mode_write_log(line, len);
+#endif
 
     if (s_prev_vprintf) {
         return s_prev_vprintf(fmt, ap);     /* 交给原处理器 (IDF 默认: 控制台) */

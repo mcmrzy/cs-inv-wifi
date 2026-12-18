@@ -45,7 +45,7 @@ CONFIG = {
     "manufacturer":   "H1",      # 厂商码 (第1-2位): H1=总部1号工厂
     "country":        "DE",      # 国家码 (第3-4位): ISO 3166-1 alpha-2
     "grade":          "A",       # 客户等级 (第5位): A=战略大客户
-    "customer_start":  1,        # 客户流水号起始 (第6-8位, 左侧补零到3位)
+    "customer_start":  1,        # 同批固定的客户流水号 (第6-8位, 左侧补零到3位)
     "year":           2025,      # 生产年份
     "month":          10,        # 生产月份 (1-12)
     "batch_size":     100,       # 本批次数量
@@ -81,6 +81,7 @@ def main():
                      "客户等级", "客户流水", "年份", "月份", "生产序列", "校验位"])
 
     count = 0
+    first_sn = last_sn = ''
     for i in range(batch_size):
         seq_num = seq_start + i
         cust_num = cust_start  # 客户流水号固定，不递增
@@ -117,6 +118,9 @@ def main():
             img_path = os.path.join(cfg["output_dir"], f"{sn}.png")
             make_qr(sn, readable, img_path)
 
+        if count == 0:
+            first_sn = sn
+        last_sn = sn
         count += 1
 
     csv_f.close()
@@ -124,8 +128,9 @@ def main():
     print(f"=" * 55)
     print(f"  批次生产完成！")
     print(f"  数量:        {count} 台")
-    print(f"  SN 范围:     {generate(mfr, country, grade + str(cust_start).zfill(3), date_code, str(seq_start).zfill(5))}")
-    print(f"            ~  {generate(mfr, country, grade + str(cust_start+batch_size-1).zfill(3), date_code, str(seq_start+batch_size-1).zfill(5))}")
+    if count:
+        print(f"  SN 范围:     {first_sn}")
+        print(f"            ~  {last_sn}")
     print(f"  厂商:        {mfr}")
     print(f"  国家/地区:   {country}")
     print(f"  客户等级:    {grade} ({GRADE_NAMES.get(grade, '')})")

@@ -1,17 +1,20 @@
 #pragma once
 #include "panel_types.h"
+#include "panel_alarm.h"
 
 typedef enum {
     PANEL_PAGE_HOME, PANEL_PAGE_MENU, PANEL_PAGE_DETAILS, PANEL_PAGE_ALARMS,
     PANEL_PAGE_SETTINGS, PANEL_PAGE_POWER, PANEL_PAGE_COMM, PANEL_PAGE_DIAG,
-    PANEL_PAGE_SETTING_GROUPS, PANEL_PAGE_DETAIL_GROUPS
+    PANEL_PAGE_SETTING_GROUPS, PANEL_PAGE_DETAIL_GROUPS, PANEL_PAGE_ALARM_HISTORY
 } panel_page_t;
 
 typedef struct {
     panel_page_t page;
     uint16_t selected;
-    uint8_t detail,detail_origin;
-    uint8_t setting_group;
+    uint8_t detail,detail_origin,diag_pages;
+    uint8_t setting_group,scan_offer;
+    uint16_t local_alarms;
+    const panel_alarm_history_view_t *alarm_history;
     bool detail_from_index,detail_index_from_page;
     bool have_result;
     panel_write_state_t last_result;
@@ -31,6 +34,8 @@ typedef struct {
     uint16_t model_return_selected;
     uint16_t draft;
     bool battery_limits_page, battery_draft;
+    bool have_live_soc;
+    uint16_t live_soc_tenths;
     uint16_t battery_charge_deciamp,battery_charge_decivolt,battery_discharge_decivolt;
     panel_config_t comm_draft;
     uint32_t pending_sequence;

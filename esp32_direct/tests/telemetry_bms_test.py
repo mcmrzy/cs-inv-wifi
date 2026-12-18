@@ -84,6 +84,9 @@ int main(void){
  s_quiet=false;online=false;report();assert(sent==before);
  online=true;telemetry_on_mqtt_connected();telemetry_tick();assert(sent==before+1);
  clock_ms+=180000;g_arm_stat.last_rx_ms=now_ms();telemetry_tick();assert(sent==before+2);
+ sample.layout=1;sample.received_ms=clock_ms-275;
+ memset(sample.bytes,255,sizeof(sample.bytes));sample.bytes[0]=1;sample.bytes[1]=9;
+ sample.bytes[98]=0x48;sample.bytes[99]=0x0d;report();assert(sent==before+3);
  return 0;
 }
 '''
@@ -97,7 +100,7 @@ exe = target.with_suffix('.exe')
 subprocess.run([str(GCC), '-std=c11', '-Wall', '-Wextra', '-Werror',
                 '-Imain/direct', '-Imain/telemetry', str(target), '-o', str(exe)], cwd=ROOT, check=True)
 reports = [json.loads(line) for line in subprocess.check_output([str(exe)], text=True).splitlines()]
-assert len(reports) == 7
+assert len(reports) == 8
 assert 'bms_summary' not in reports[0]
 for report in reports:
     assert len(json.dumps(report, separators=(',', ':'))) < 1024
@@ -109,4 +112,7 @@ for report, age in zip(reports[1:], (0, 120001, 4294967295, 0, 0, 180000)):
     assert summary['age_ms'] == age
 assert reports[1]['bms_summary']['bytes'] == [255] * 100
 assert reports[4]['bms_summary']['bytes'] == [0] * 100
-print('PASS real heartbeat JSON: BMS missing/fresh/stale/wrap/zero, periodic/reconnect/query, DSP freshness, OTA quiet, publish outside mutex')
+assert reports[7]['bms_summary'] == {
+    'layout': 1, 'age_ms': 275, 'bytes': [1, 9] + [255] * 96 + [0x48, 0x0d],
+}
+print('PASS real heartbeat JSON: CMD08 and panel C32, BMS missing/fresh/stale/wrap/zero, periodic/reconnect/query, DSP freshness, OTA quiet, publish outside mutex')

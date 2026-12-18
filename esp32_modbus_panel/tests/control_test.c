@@ -10,6 +10,8 @@ typedef struct {
     panel_io_result_t result;
     bool marker, match, override_actual,read_error,marker_error,marker_exception;
     bool override_flags,actual_exception;
+    uint16_t timeout_reg;
+    unsigned timeouts;
     uint16_t written, actual,flags;
 } fake_t;
 static uint32_t now(void *p) { return ((fake_t *)p)->now; }
@@ -17,6 +19,7 @@ static void sleep_ms(void *p,uint32_t n) { ((fake_t *)p)->now += n; }
 static panel_io_result_t read_reg(void *p,uint16_t a,uint16_t n,uint16_t *v,uint8_t *e)
 {
     fake_t *f=p; (void)n; (void)e; f->reads++;
+    if(a==f->timeout_reg && f->timeouts){f->timeouts--;return PANEL_IO_TIMEOUT;}
     if(f->read_error || (a>=0x4100 && f->marker_error))return PANEL_IO_ERROR;
     if(a>=0x4100 && f->marker_exception){*e=2;return PANEL_IO_EXCEPTION;}
     if(a<0x4100 && f->actual_exception){*e=2;return PANEL_IO_EXCEPTION;}
@@ -113,6 +116,21 @@ static void incremental(void)
     f.now+=499;assert(!panel_control_tick(&c,&s,&io) && f.reads==0);
     f.now++;assert(!panel_control_tick(&c,&s,&io) && f.reads==1);
     assert(panel_control_tick(&c,&s,&io) && f.reads==2 && s.write_state==PANEL_WRITE_UNCERTAIN);
+    /* The first silent read keeps the write pending. The next owner tick
+     * reads the same register, including across the normal confirmation deadline. */
+    for(unsigned missing=1;missing<=2;missing++){
+        setup(&s,&f);c=(panel_control_t){0};f.timeout_reg=0x140;f.timeouts=missing;
+        s.setting_reads[0].address=0x4103;
+        assert(panel_control_begin(&c,&s,0x4103,1,&io));
+        assert(!panel_control_tick(&c,&s,&io));
+        f.now+=2999;
+        assert(!panel_control_tick(&c,&s,&io) && f.reads==1 && s.write_state==PANEL_WRITE_ACK);
+        assert(s.setting_reads[0].state==PANEL_SETTING_UNREAD);
+        f.now+=100;
+        assert(panel_control_tick(&c,&s,&io) && f.reads==2 && f.writes==1);
+        assert(s.write_state==(missing==1?PANEL_WRITE_CONFIRMED:PANEL_WRITE_UNCERTAIN));
+        assert(s.setting_reads[0].state==(missing==1?PANEL_SETTING_VALUE:PANEL_SETTING_TIMEOUT));
+    }
     puts("PASS incremental control: one transaction/tick, sampling during marker/adoption waits, single completion/write, delayed admission and uptime wrap");
 }
 
@@ -153,11 +171,16 @@ static void power_voltage(void)
         }
     }
     for(unsigned scenario=0;scenario<5;scenario++){
-        setup(&s,&f);c=(panel_control_t){0};
+        setup(&s,&f);c=(panel_control_t){0};s.config.profile_override=PANEL_PROFILE_6KU;
         f.override_actual=true;f.actual=5; /* Running status and receipt alone are insufficient. */
         f.now=6000;panel_store(&s,0x42,2,f.now);
         if(scenario!=4)
             panel_store(&s,OUTPUT_VOLTAGE,scenario==1?2300:0,scenario==2?100:f.now);
+        if(scenario==1 || scenario==2 || scenario==4){
+            assert(!panel_control_begin(&c,&s,0x4123,1,&io));
+            assert(!f.writes && s.write_state==PANEL_WRITE_REJECTED);
+            continue;
+        }
         assert(panel_control_begin(&c,&s,0x4123,1,&io));
         assert(!panel_control_tick(&c,&s,&io));
         for(unsigned i=1;i<12;i++){
@@ -174,11 +197,13 @@ static void power_voltage(void)
     }
 
     setup(&s,&f);c=(panel_control_t){0};f.result=PANEL_IO_EXCEPTION;
+    s.config.profile_override=PANEL_PROFILE_6KU;
     panel_store(&s,OUTPUT_VOLTAGE,2300,f.now);
     assert(panel_control_begin(&c,&s,0x4123,2,&io));
     assert(panel_control_tick(&c,&s,&io) && s.write_state==PANEL_WRITE_REJECTED && s.exception==3);
 
     setup(&s,&f);c=(panel_control_t){0};f.result=PANEL_IO_ERROR;
+    s.config.profile_override=PANEL_PROFILE_6KU;
     panel_store(&s,OUTPUT_VOLTAGE,2300,f.now);
     assert(panel_control_begin(&c,&s,0x4123,2,&io));
     assert(!panel_control_tick(&c,&s,&io));
@@ -186,12 +211,14 @@ static void power_voltage(void)
     assert(panel_control_tick(&c,&s,&io) && s.write_state==PANEL_WRITE_UNCERTAIN && f.writes==1);
 
     setup(&s,&f);c=(panel_control_t){0};
+    s.config.profile_override=PANEL_PROFILE_6KU;
     panel_control_write(&c,&s,0x4123,0,&io);
     assert(f.writes==1 && f.reads==1 && s.write_state==PANEL_WRITE_PROTOCOL_ACCEPTED);
     setup(&s,&f);c=(panel_control_t){0};
+    s.config.profile_override=PANEL_PROFILE_6KU;
     panel_store(&s,OUTPUT_VOLTAGE,2300,f.now);
     assert(panel_control_begin(&c,&s,0x4123,2,&io));
-    c.require_opposite_output=true;
+    /* The UART owner enforces the guard even for callers with no flags. */
     panel_store(&s,OUTPUT_VOLTAGE,0,f.now);
     assert(panel_control_tick(&c,&s,&io) && s.write_state==PANEL_WRITE_REJECTED);
     assert(f.writes==0);
@@ -202,6 +229,22 @@ int main(void)
 {
     static panel_snapshot_t s; fake_t f; panel_control_t c={0};
     panel_control_io_t io={&f,now,sleep_ms,read_reg,write_reg,publish};
+    const panel_profile_t managed[]={PANEL_PROFILE_2KU,PANEL_PROFILE_3KU,PANEL_PROFILE_6KU,
+                                     PANEL_PROFILE_6KU_PARALLEL,PANEL_PROFILE_12KU,PANEL_PROFILE_5KU,PANEL_PROFILE_4KL};
+    for(unsigned i=0;i<sizeof(managed)/sizeof(*managed);i++){
+        setup(&s,&f);c=(panel_control_t){0};s.config.profile_override=managed[i];
+        if(i>=5){
+            s.config.profile_override=PANEL_PROFILE_UNKNOWN;
+            panel_observe_identity(&s,1,i==5?0x20:0x70,f.now);
+            panel_observe_identity(&s,1,i==5?0x20:0x70,f.now);
+        }
+        panel_store(&s,0x42,2,f.now);
+        panel_control_write(&c,&s,0x411e,4,&io);
+        assert(f.writes==1 && f.written==4 && f.reads==1);
+        assert(c.actual_reg==0x0190 && c.readback_valid && c.readback_value==4);
+        assert(s.write_state==PANEL_WRITE_CONFIRMED);
+    }
+    c=(panel_control_t){0};
     /* Settings use 03 after 10: CV/float read the BAT setpoints, not live
      * battery voltage. An ACK or a completion marker cannot hide a mismatch. */
     const uint16_t voltage_regs[]={0x410a,0x410b};

@@ -42,7 +42,7 @@ int main(void)
     expect(leds[LED_CHG], LED_BLUE, LED_BREATHE);
     expect(leds[LED_ALM], LED_YELLOW, LED_STEADY);
     uint8_t pixels[PANEL_LED_BYTES];
-    const uint8_t expected[] = {0, 0, 24, 0, 0, 24, 24, 0, 0, 12, 24, 0};
+    const uint8_t expected[] = {0, 0, 24, 0, 0, 24, 17, 0, 0, 10, 19, 0};
     panel_indicators_grb(leds, 1000, 24, pixels);
     assert(memcmp(pixels, expected, sizeof(pixels)) == 0);
 

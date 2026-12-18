@@ -1,0 +1,118 @@
+# 将 host 改成面板 Home Assistant 页面显示的 IPv4 地址。
+# 已有 modbus: 时，只合并下面的列表项。每台面板应使用不同的 name 和 unique_id。
+modbus:
+  - name: csergy_panel
+    type: udp
+    host: 192.168.1.100
+    port: 502
+    timeout: 3
+    sensors:
+      - name: "CSERGY 运行状态"
+        unique_id: csergy_panel_mode
+        slave: 1
+        address: 66
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+      - name: "CSERGY 市电电压"
+        unique_id: csergy_panel_grid_voltage
+        slave: 1
+        address: 80
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: voltage
+        unit_of_measurement: "V"
+        state_class: measurement
+        scale: 0.1
+        precision: 1
+      - name: "CSERGY 市电频率"
+        unique_id: csergy_panel_grid_frequency
+        slave: 1
+        address: 82
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: frequency
+        unit_of_measurement: "Hz"
+        state_class: measurement
+        scale: 0.01
+        precision: 2
+      - name: "CSERGY 市电功率"
+        unique_id: csergy_panel_grid_power
+        slave: 1
+        address: 83
+        input_type: holding
+        data_type: int16
+        scan_interval: 30
+        device_class: power
+        unit_of_measurement: "W"
+        state_class: measurement
+      - name: "CSERGY 输出电压"
+        unique_id: csergy_panel_output_voltage
+        slave: 1
+        address: 88
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: voltage
+        unit_of_measurement: "V"
+        state_class: measurement
+        scale: 0.1
+        precision: 1
+      - name: "CSERGY 负载功率"
+        unique_id: csergy_panel_load_power
+        slave: 1
+        address: 91
+        input_type: holding
+        data_type: int16
+        scan_interval: 30
+        device_class: power
+        unit_of_measurement: "W"
+        state_class: measurement
+      - name: "CSERGY 电池电压"
+        unique_id: csergy_panel_battery_voltage
+        slave: 1
+        address: 128
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: voltage
+        unit_of_measurement: "V"
+        state_class: measurement
+        scale: 0.1
+        precision: 1
+      - name: "CSERGY 电池电流"
+        unique_id: csergy_panel_battery_current
+        slave: 1
+        address: 129
+        input_type: holding
+        data_type: int16
+        scan_interval: 30
+        device_class: current
+        unit_of_measurement: "A"
+        state_class: measurement
+        scale: 0.1
+        precision: 1
+      - name: "CSERGY 电池电量"
+        unique_id: csergy_panel_battery_soc
+        slave: 1
+        address: 132
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: battery
+        unit_of_measurement: "%"
+        state_class: measurement
+        scale: 0.1
+        precision: 1
+      - name: "CSERGY 光伏总功率"
+        unique_id: csergy_panel_pv_power
+        slave: 1
+        address: 160
+        input_type: holding
+        data_type: uint16
+        scan_interval: 30
+        device_class: power
+        unit_of_measurement: "W"
+        state_class: measurement

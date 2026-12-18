@@ -11,7 +11,7 @@ static void set(unsigned a,uint16_t v,uint32_t stamp)
 static void setup(void)
 {
     memset(&s,0,sizeof(s));s.now_ms=2000;
-    s.config=(panel_config_t){1,9600,0,PANEL_PROFILE_6KU};
+    s.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_6KU};
     const unsigned regs[]={0x42,0x43,0x44,0x46,0x47,0x48,0x49,0x50,0x51,0x52,0x53,
         0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x80,0x81,0x84,0x85,
         0x96,0x97,0x98,0x99,0x9a,0x9b,0xa0,0x154,0x330,0x331};
@@ -25,8 +25,60 @@ static void setup(void)
     set(0xa0,1000,1900);set(0x154,4000,1900);set(0x330,321,1900);set(0x331,456,1900);
     set(0x150,4,1900);
 }
+static void check_soc_readback(void)
+{
+    setup();
+    s.detected_profile=PANEL_PROFILE_6KU;
+    set(0x38,1,1900);set(0x39,0x10,1900);set(0x41,2,1900);set(0x190,4,1900);
+    RunParamDef run;
+    panel_home_readings_t home;
+    bool reported[RUN_PARAM_WORDS];
+    uint32_t received;
+    for(unsigned pct=0;pct<=100;pct++){
+        set(0x8a,pct,1900);
+        for(unsigned scale=1;scale<=10;scale+=9){
+            set(0x84,pct*scale,1900);
+            full_mb_home(&s,NULL,&home);
+            assert(home.battery_soc==pct && (home.meter[PANEL_HOME_BATTERY].fresh&PANEL_HOME_SOC));
+            assert(full_mb_measurement(&s,&run,&received) && run.BatterySOC==pct);
+            assert(full_mb_partial_telemetry(&s,&run,reported) && run.BatterySOC==pct &&
+                   reported[offsetof(RunParamDef,BatterySOC)/2]);
+            uint16_t raw;
+            assert(panel_value(&s,0x84,&raw) && raw==pct*scale);
+        }
+    }
+    set(0x84,29,1900);set(0x8a,29,1900);
+    const panel_snapshot_t good=s;
+    for(unsigned i=0;i<13;i++){
+        s=good;
+        switch(i){
+        case 0:set(0x8a,3,1900);break; /* Actual 2.9%, BMS rounds to 3%. */
+        case 1:set(0x8a,29,1899);break;
+        case 2:panel_invalidate(&s,0x8a);break;
+        case 3:set(0x41,1,1900);break;
+        case 4:set(0x48,0x40,1900);break;
+        case 5:s.detected_profile=s.config.profile_override=PANEL_PROFILE_12KU;break;
+        case 6:s.scanning=true;break;
+        case 7:set(0x190,5,1900);break;
+        case 8:panel_invalidate(&s,0x190);break;
+        case 9:s.now_ms=3901;break;
+        case 10:panel_invalidate(&s,0x42);break;
+        case 11:set(0x8a,0xffff,1900);break;
+        case 12:set(0x41,0,1900);break;
+        }
+        full_mb_home(&s,NULL,&home);
+        assert(home.battery_soc==2);
+    }
+    s=good;
+    set(0x39,0x11,1900);s.detected_profile=PANEL_PROFILE_6KU_PARALLEL;
+    panel_invalidate(&s,0x330);
+    assert(full_mb_partial_telemetry(&s,&run,reported) && run.BatterySOC==29);
+    puts("PASS 6KU PYL SOC 0..100 percent, mirrored and normal 0084, raw preserved");
+}
+
 int main(void)
 {
+    check_soc_readback();
     RunParamDef run;uint32_t received=0;panel_command_t command;direct_dsp_status_t status;
     setup();s.config.profile_override=PANEL_PROFILE_UNKNOWN;
     assert(!full_mb_registry_model(&s));
@@ -77,7 +129,38 @@ int main(void)
     s.now_ms=2000;
 
     panel_home_readings_t home;
-    full_mb_home(&s,NULL,&home);
+    const uint16_t ratings[][3]={{0x60,2000,3000},{0x50,3600,5000},{0x10,6500,9000},
+        {0x11,6500,9000},{0x40,12000,15000},{0x41,10000,15000},{0x42,8000,15000},
+        {0x43,12000,15000},{0x44,10000,15000},{0x45,8000,15000},{0x70,0,0}};
+    for(unsigned i=0;i<sizeof(ratings)/sizeof(ratings[0]);i++){
+        setup();s.config.profile_override=PANEL_PROFILE_UNKNOWN;
+        panel_observe_identity(&s,0,ratings[i][0],2000);
+        full_mb_home(&s,NULL,&home);
+        bool twelve=ratings[i][0]>=0x40 && ratings[i][0]<=0x45;
+        assert(home.rated_watts==(twelve?ratings[i][1]:0) && home.pv_max_watts==(twelve?15000:0));
+        assert(panel_effective_profile(&s)==PANEL_PROFILE_UNKNOWN);
+        panel_observe_identity(&s,0,ratings[i][0],2100);
+        full_mb_home(&s,NULL,&home);
+        assert(home.rated_watts==ratings[i][1] && home.pv_max_watts==ratings[i][2]);
+        if(twelve){
+            s.now_ms+=PANEL_FRESH_MS+1;
+            full_mb_home(&s,NULL,&home);
+            assert(home.rated_watts==ratings[i][1] && home.pv_max_watts==15000);
+            assert(!panel_effective_profile(&s) && !panel_bms_profile(&s));
+            s.scanning=true;full_mb_home(&s,NULL,&home);assert(!home.rated_watts);
+            s.scanning=false;
+            panel_observe_identity(&s,0x10,0x40,s.now_ms);
+            full_mb_home(&s,NULL,&home);assert(!home.rated_watts);
+            panel_observe_identity(&s,1,ratings[i][0],s.now_ms+100);
+            full_mb_home(&s,NULL,&home);assert(home.rated_watts==ratings[i][1]);
+            panel_config_t changed=s.config;changed.address=2;
+            panel_device_context_reset(&s,&changed);
+            full_mb_home(&s,NULL,&home);assert(!home.rated_watts);
+        }
+    }
+    s.config.profile_override=PANEL_PROFILE_6KU;
+    full_mb_home(&s,NULL,&home);assert(!home.rated_watts && !home.pv_max_watts);
+    setup();full_mb_home(&s,NULL,&home);assert(home.rated_watts==6500 && home.pv_max_watts==9000);
     assert(home.meter[PANEL_HOME_GRID].watts==1000);
     assert(home.meter[PANEL_HOME_SOLAR].watts==1000);
     assert(home.meter[PANEL_HOME_LOAD].watts==500);
@@ -85,7 +168,7 @@ int main(void)
     assert(home.battery_soc==67 && home.battery_direction==1);
     for(unsigned i=0;i<PANEL_HOME_COUNT;i++)
         assert((home.meter[i].fresh&(PANEL_HOME_POWER|PANEL_HOME_VOLTAGE))==(PANEL_HOME_POWER|PANEL_HOME_VOLTAGE));
-    s.now_ms=3900;set(0x58,2301,3900);set(0x5b,0,3900);panel_invalidate(&s,0x96);
+    s.now_ms=31900;set(0x58,2301,s.now_ms);set(0x5b,0,s.now_ms);panel_invalidate(&s,0x96);
     full_mb_home(&s,NULL,&home);
     assert(home.meter[PANEL_HOME_GRID].available==(PANEL_HOME_POWER|PANEL_HOME_VOLTAGE) && !home.meter[PANEL_HOME_GRID].fresh);
     assert(home.meter[PANEL_HOME_SOLAR].available==PANEL_HOME_POWER && !home.meter[PANEL_HOME_SOLAR].fresh);
@@ -190,7 +273,10 @@ int main(void)
     setup();assert(full_mb_make_write(&s,0,2,false,&command) && command.address==0x4102 && command.value==0);
     assert(!full_mb_make_write(&s,0,1,false,&command));
     assert(full_mb_make_write(&s,1,60,false,&command) && command.address==0x4106 && command.value==6);
+    assert(!full_mb_make_write(&s,1,600,true,&command));
+    set(0x38,0,1900);set(0x39,0x10,1900);
     assert(full_mb_make_write(&s,1,600,true,&command) && command.value==6);
+    panel_invalidate(&s,0x38);panel_invalidate(&s,0x39);
     assert(!full_mb_make_write(&s,1,61,false,&command));
     assert(full_mb_make_write(&s,7,2300,false,&command) && command.value==2);
     assert(full_mb_make_write(&s,8,6000,false,&command) && command.value==1);
@@ -281,12 +367,21 @@ int main(void)
         }
         set(0x351,0xffff,1900);
         assert(!full_mb_read_config(&s,FULL_MB_INVERTER_MUTE,true,&value));
+        panel_invalidate(&s,0x58);
+        assert(!full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,1,true,&command));
+        set(0x58,1000,1999);
+        assert(!full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,1,true,&command));
+        set(0x58,0,1999);
         assert(full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,1,true,&command));
+        assert(command.require_opposite_output);
         assert(command.address==0x4123 && command.value==1);
         assert(!full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,2,true,&command));
         assert(!full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,1,false,&command));
         set(0x42,3,1999);
+        assert(!full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,2,true,&command));
+        set(0x58,2300,1999);
         assert(full_mb_make_write(&s,FULL_MB_AC_POWER_INDEX,2,true,&command));
+        assert(command.require_opposite_output);
         assert(command.address==0x4123 && command.value==2);
         set(0x150,2,1900);
         assert(full_mb_make_write(&s,40,25,true,&command) && command.address==0x4120 && command.value==25);
@@ -319,6 +414,32 @@ int main(void)
             set(0x150,2,1900);
             assert(!full_mb_read_config(&s,28,true,&value));
             assert(!full_mb_make_write(&s,26,1,true,&command));
+        }else if(profiles[i]==PANEL_PROFILE_6KU || profiles[i]==PANEL_PROFILE_6KU_PARALLEL){
+            assert(full_mb_make_write(&s,26,1,true,&command) && command.address==0x4112);
+            assert(full_mb_make_write(&s,27,584,true,&command) && command.value==584);
+            assert(full_mb_make_write(&s,28,120,true,&command) && command.address==0x4114);
+            assert(!full_mb_make_write(&s,28,65,true,&command));
+            assert(!full_mb_make_write(&s,29,60,true,&command));
+            assert(full_mb_make_write(&s,30,30,true,&command) && command.address==0x4116);
+            assert(full_mb_make_write(&s,18,1300,true,&command) && command.address==0x4142 && command.value==24);
+            assert(!full_mb_make_write(&s,18,1310,true,&command));
+            assert(!full_mb_make_write(&s,18,123,true,&command));
+            assert(full_mb_make_write(&s,10,600,true,&command) && command.address==0x4105 && command.value==60);
+            assert(full_mb_make_write(&s,1,600,true,&command) && command.value==6);
+            assert(full_mb_make_write(&s,11,480,true,&command) && command.address==0x410c);
+            assert(full_mb_make_write(&s,12,540,true,&command) && command.address==0x410d);
+            assert(!full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_CV,560,true,&command));
+            assert(full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_MODE,3,true,&command) && command.address==0x4107);
+            assert(!full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_MODE,5,true,&command));
+            set(0x150,4,1900);set(0x177,564,1900);set(0x178,540,1900);
+            assert(!full_mb_make_write(&s,26,1,true,&command));
+            assert(full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_CV,560,true,&command) && command.address==0x410a);
+            assert(!full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_CV,530,true,&command));
+            assert(!full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_FLOAT,570,true,&command));
+            assert(full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_FLOAT,530,true,&command) && command.address==0x410b);
+            panel_invalidate(&s,0x39);
+            assert(!full_mb_make_write(&s,18,600,true,&command));
+            assert(!full_mb_make_write(&s,FULL_MB_PANEL_BATTERY_MODE,3,true,&command));
         }else{
             assert(!full_mb_make_write(&s,26,1,true,&command));
         }
@@ -328,5 +449,61 @@ int main(void)
     }
     set(0x179,6000,1900);
     assert(full_mb_read_config(&s,1,true,&value) && value==600);
-    puts("PASS full mapping: units, current direction, oldest timestamp, alarm/config conversion, SOC flags and 3KU equalization guards");
+    setup();
+    set(0x38,0x10,1900);set(0x39,0x10,1900);
+    set(0x150,3,1900);set(0x159,440,1900);set(0x177,576,1900);
+    set(0x178,544,1900);set(0x15c,470,1900);set(0x15d,2,1900);
+    set(0x350,(1U<<7)|(1U<<8),1900);set(0x351,1U<<6,1900);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_MODE,true,&value) && value==3);
+    set(0x150,4,1900);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_MODE,true,&value) && value==4);
+    set(0x150,5,1900);
+    assert(!full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_MODE,true,&value));
+    set(0x150,3,1900);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_LOW_ALARM,true,&value) && value==440);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_CV,true,&value) && value==576);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_FLOAT,true,&value) && value==544);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_OUTPUT2_CUTOFF,true,&value) && value==470);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_OUTPUT2_DURATION,true,&value) && value==120);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_GENERATOR_ENABLED,true,&value) && value==1);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_INVERTER_AUTO_BLANK,true,&value) && value==1);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_RELAY_SOFT_START,true,&value) && value==1);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_AUTO_HOME,true,&value) && value==0);
+    set(0x150,1,1900);set(0x17e,576,1900);set(0x17f,2,1900);set(0x181,48,1900);
+    assert(full_mb_read_config(&s,27,true,&value) && value==576);
+    assert(full_mb_read_config(&s,28,true,&value) && value==120);
+    assert(full_mb_read_config(&s,30,true,&value) && value==2);
+    set(0x141,2,1900);
+    assert(!full_mb_read_config(&s,FULL_MB_PANEL_PARALLEL_MODE,true,&value));
+    s.config.profile_override=PANEL_PROFILE_6KU_PARALLEL;
+    set(0x38,0x11,1900);set(0x39,0x11,1900);
+    assert(full_mb_read_config(&s,FULL_MB_PANEL_PARALLEL_MODE,true,&value) && value==2);
+    panel_invalidate(&s,0x177);
+    assert(!full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_CV,true,&value));
+    assert(!full_mb_read_config(&s,FULL_MB_PANEL_BATTERY_MODE,false,&value));
+    assert(!full_mb_make_write(&s,FULL_MB_PANEL_RELAY_SOFT_START,1,true,&command));
+    const uint16_t model_codes[] = {0x60, 0x50, 0x40};
+    for (unsigned i = 0; i < sizeof(model_codes) / sizeof(model_codes[0]); ++i) {
+        setup();
+        s.config.profile_override = PANEL_PROFILE_UNKNOWN;
+        (void)panel_observe_identity(&s, 0, model_codes[i], 1900);
+        assert(panel_observe_identity(&s, 0, model_codes[i], 2000));
+        set(0x150, 3, 1900);
+        set(0x141, 2, 1900);
+        set(0x15d, 2, 1900);
+        set(0x350, 1U << 8, 1900);
+        set(0x177, 576, 1900);
+        bool three = model_codes[i] == 0x50;
+        bool parallel = model_codes[i] == 0x40;
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_BATTERY_MODE_3KU, true, &value) == three);
+        if (three) assert(value == 3);
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_BATTERY_MODE, true, &value) == !three);
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_PARALLEL_MODE, true, &value) == parallel);
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_OUTPUT2_DURATION, true, &value) == !three);
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_GENERATOR_ENABLED, true, &value) && value == 1);
+        assert(full_mb_read_config(&s, FULL_MB_PANEL_BATTERY_CV, true, &value) && value == 576);
+        panel_invalidate(&s, 0x39);
+        assert(!full_mb_read_config(&s, FULL_MB_PANEL_BATTERY_CV, true, &value));
+    }
+    puts("PASS full mapping: units, fresh identity, Modbus family config and read/write guards");
 }

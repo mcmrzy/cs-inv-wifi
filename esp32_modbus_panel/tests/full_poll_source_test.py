@@ -9,7 +9,7 @@ for forbidden in ['DSP_PORT', 'DSP_BAUD', 'direct_dsp_make_request(', 'direct_ds
 for match in re.finditer(r'\buart_(?:write_bytes|read_bytes|flush_input|wait_tx_done|param_config|set_pin|driver_install)\(([^,\)]+)', source):
     assert match.group(1).strip() == 'BMS_PORT', match.group(0)
 assert 'image->target!=DIRECT_IAP_BMS' in source
-assert 'panel_bus_submit_sequence' in source
+assert 'panel_bus_submit_in_context' in source
 assert 'panel_result_find(&s_mb,s_write.sequence)' in source
 assert 'PANEL_WRITE_PROCESSED' in source
 assert 'panel_bus_set_quiet' in source
@@ -27,7 +27,7 @@ assert 'g_arm_stat.last_rx_ms=panel_stamp(&s_mb,0x42)' in source
 assert 'INV_DATA %s problem_reg=' in source
 assert 'UART1 TX=%d RX=%d bytes=%u failures=%lu head=%s' in source
 bus=(root/'main/panel_bus.c').read_text(encoding='utf-8-sig')
-assert 'INV_LINK %s UART0 TX=1 RX=0 invert=off' in bus
+assert 'INV_LINK %s UART0 TX=1 RX=0 invert=%s' in bus
 assert 'INV_RX last_fail addr=' in bus
 bridge=source[source.index('static void bridge_task('):source.index('/* BMS IAP callbacks')]
 assert 'ESP_LOG' not in bridge and 'printf(' not in bridge, 'Small bridge task must not enter printf/newlib'
@@ -44,10 +44,15 @@ for rel in ['sdkconfig.full','full/sdkconfig.defaults']:
 assert 'bridge_stack_free=%u' in source
 assert 'diagnostic=s_data_diagnostic;' in tick
 assert 'Modbus: TX1 RX0 INV:both' not in (root/'full/direct_ui.c').read_text(encoding='utf-8')
-assert '"GPIO1 TX / GPIO0 RX"' in (root/'main/panel_ui.c').read_text(encoding='utf-8')
+assert 'GPIO1 TX / GPIO0 RX' in (root/'main/panel_ui.c').read_text(encoding='utf-8')
 assert '#define MAIN_LOOP_STACK_SIZE 6144U' in boot
 assert 'arm_poll_tick();' in boot
 print('PASS diagnostic wiring: visible at normal log level, UART0 status reachability distinct from full data, bounded UART1 hex')
 print('PASS hotfix: bridge avoids newlib formatting, log after unlock on main loop, pin swap/config/help consistent, BMS pins unchanged')
 
 
+
+runtime=(Path(__file__).resolve().parents[1]/'full/full_panel_runtime.inc').read_text(encoding='utf-8')
+assert 'panel_usb_mode_get()==PANEL_USB_READ_ONLY' in bridge
+assert 'panel_bms_manage(' in bridge and 'panel_battery_auto_' not in runtime
+assert 'panel_bms_guard_tick(' in bridge and 'panel_bms_guard_tick(' not in runtime

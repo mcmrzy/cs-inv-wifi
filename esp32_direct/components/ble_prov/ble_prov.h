@@ -20,6 +20,13 @@ typedef void (*BleProvConnCallback)(uint16_t conn_handle);
  * @param fw_version 固件版本号
  */
 bool ble_prov_start(const char *device_sn, const char *fw_version);
+void ble_prov_enable_system_pairing(bool (*device_pin)(uint32_t *pin));
+bool ble_prov_system_pairing_enabled(void);
+void ble_prov_close_pairing(void);
+bool ble_prov_pairing_pin(uint32_t *pin);
+void ble_prov_cancel_pairing(void);
+bool ble_prov_link_authorized(uint16_t connection);
+int ble_prov_require_authorized(uint16_t connection);
 /* start/restore true means accepted (or still held by another pause owner),
  * never proof of async host sync/advertising. Poll readiness before presenting
  * local access as available. Both false after acceptance means pending; failed
@@ -83,6 +90,8 @@ bool ble_prov_is_suspended(void);
  * return means the host is unavailable; do not call release in that case. */
 bool ble_prov_host_acquire(void);
 void ble_prov_host_release(void);
+/* Run from the application task to restart advertising after a link closes. */
+void ble_prov_poll(void);
 
 typedef void (*BleHostResetCb)(void);
 void ble_prov_set_host_reset_cb(BleHostResetCb cb);

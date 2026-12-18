@@ -120,8 +120,8 @@ class SNBatchGUI:
         self.grade_combo.set("A - 战略大客户")
         self.grade_combo.pack(side='left')
 
-        self._add_field(left, "客户流水起始 (第6-8位)", "cust_start", "1",
-                        tooltip="3位数字, 不足补零, 如 001")
+        self._add_field(left, "客户流水 (第6-8位)", "cust_start", "1",
+                        tooltip="同批固定，3位数字，不足补零，如 001")
 
         # 生产年份 + 月份
         row3 = CTkFrame(left, fg_color='transparent')
@@ -250,7 +250,7 @@ class SNBatchGUI:
             if mfr and country and c1 and s1 and n > 0:
                 first = generate(mfr, country, grade + c1.zfill(3),
                                  yc + mc, s1.zfill(5))
-                last = generate(mfr, country, grade + str(int(c1)+n-1).zfill(3),
+                last = generate(mfr, country, grade + c1.zfill(3),
                                 yc + mc, str(int(s1)+n-1).zfill(5))
                 if first and last:
                     self.range_preview.configure(
@@ -283,10 +283,10 @@ class SNBatchGUI:
                 self._set_status("数量需在 1-9999 之间", C['error']); return
 
             self.sn_list = []
+            cust_str = f"{int(c1):03d}"
+            customer = grade + cust_str
             for i in range(n):
                 seq_str = str(int(s1) + i).zfill(5)
-                cust_str = str(int(c1) + i).zfill(3)
-                customer = grade + cust_str
                 sn = generate(mfr, country, customer, yc + mc, seq_str)
                 if not sn:
                     self._set_status(f"第{i+1}台生成失败", C['error']); return

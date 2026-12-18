@@ -6,6 +6,7 @@
 #include "esp_heap_caps.h"
 #include "host/ble_hs.h"
 #include "host/ble_gap.h"
+#include "host/ble_sm.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "services/gap/ble_svc_gap.h"
@@ -28,6 +29,12 @@ static char s_pending_ssid[33] = {0};
 static char s_pending_password[65] = {0};
 static bool s_ssid_written = false;
 static atomic_ushort s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static bool s_system_pairing;
+static bool (*s_device_pin)(uint32_t *pin);
+static portMUX_TYPE s_pairing_lock = portMUX_INITIALIZER_UNLOCKED;
+static TickType_t s_pairing_started;
+static uint32_t s_pairing_pin;
+static bool s_pairing_open;
 static uint16_t s_status_val_handle = 0;
 static uint8_t s_own_addr_type;
 static char s_status_cache[16] = "waiting";
@@ -63,6 +70,7 @@ static bool s_restore_needed;
 static bool s_advertising_before_suspend;
 static atomic_bool s_ota_suspended;
 static atomic_bool s_advertising_enabled;
+static atomic_bool s_readvertise_pending;
 
 /* 服务 UUID: 43534956-5052-1000-8000-00805f9b34fb */
 static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
@@ -227,11 +235,76 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
     {0},
 };
 
+void ble_prov_enable_system_pairing(bool (*device_pin)(uint32_t *pin))
+{
+    s_device_pin = device_pin;
+    s_system_pairing = device_pin != NULL;
+}
+bool ble_prov_system_pairing_enabled(void) { return s_system_pairing; }
+
+static bool ble_prov_open_pairing(void)
+{
+    if (!s_system_pairing || !ble_prov_is_ready() || ble_prov_is_suspended()) return false;
+    uint32_t pin;
+    if (!s_device_pin(&pin) || pin >= 1000000U) return false;
+    TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_pairing_lock);
+    if (!s_pairing_open || (TickType_t)(now - s_pairing_started) >= pdMS_TO_TICKS(90000)) {
+        s_pairing_pin = pin;
+        s_pairing_started = now;
+        s_pairing_open = true;
+    }
+    portEXIT_CRITICAL(&s_pairing_lock);
+    return true;
+}
+
+void ble_prov_close_pairing(void)
+{
+    portENTER_CRITICAL(&s_pairing_lock);
+    s_pairing_open = false;
+    s_pairing_pin = 0;
+    portEXIT_CRITICAL(&s_pairing_lock);
+}
+
+bool ble_prov_pairing_pin(uint32_t *pin)
+{
+    TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_pairing_lock);
+    bool open = s_pairing_open && (TickType_t)(now - s_pairing_started) < pdMS_TO_TICKS(90000);
+    if (open && pin) *pin = s_pairing_pin;
+    portEXIT_CRITICAL(&s_pairing_lock);
+    return open;
+}
+
+static bool authenticated(const struct ble_gap_conn_desc *desc)
+{
+    return desc->sec_state.encrypted && desc->sec_state.authenticated &&
+           desc->sec_state.bonded && desc->sec_state.key_size == 16;
+}
+
+bool ble_prov_link_authorized(uint16_t connection)
+{
+    if (!s_system_pairing) return true;
+    struct ble_gap_conn_desc desc;
+    return ble_gap_conn_find(connection, &desc) == 0 && authenticated(&desc);
+}
+
+int ble_prov_require_authorized(uint16_t connection)
+{
+    if (!s_system_pairing) return 0;
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(connection, &desc) != 0) return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+    if (authenticated(&desc)) return 0;
+    ble_gap_security_initiate(connection);
+    return BLE_ATT_ERR_INSUFFICIENT_AUTHEN;
+}
+
 void ble_prov_notify_status(const char *status)
 {
     strlcpy(s_status_cache, status, sizeof(s_status_cache));
     if (!ble_prov_host_acquire()) return;
-    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_status_val_handle == 0) {
+    if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || s_status_val_handle == 0 ||
+        !ble_prov_link_authorized(s_conn_handle)) {
         ble_prov_host_release();
         return;
     }
@@ -251,9 +324,25 @@ void ble_prov_notify_status(const char *status)
     ble_prov_host_release();
 }
 
+void ble_prov_cancel_pairing(void)
+{
+    if (!ble_prov_pairing_pin(NULL)) return;
+    uint16_t connection = atomic_load(&s_conn_handle);
+    ble_prov_close_pairing();
+    if (connection != BLE_HS_CONN_HANDLE_NONE && ble_prov_host_acquire()) {
+        if (!ble_prov_link_authorized(connection))
+            ble_gap_terminate(connection, BLE_ERR_REM_USER_CONN_TERM);
+        ble_prov_host_release();
+    }
+}
+
 static int gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    if (attr_handle != s_sn_val_handle && attr_handle != s_fw_val_handle && attr_handle != s_mac_val_handle) {
+        int security = ble_prov_require_authorized(conn_handle);
+        if (security) return security;
+    }
     /* Forward OTA characteristic events to ble_ota */
     if (s_ota_access_cb &&
         (attr_handle == s_ota_ctrl_handle ||
@@ -331,8 +420,9 @@ void ble_prov_set_gap_event_forward(BleGapEventForwardCb cb) {
 static int gap_event_cb(struct ble_gap_event *event, void *arg)
 {
     /* 转发给 ble_ct */
+    int forwarded = BLE_GAP_REPEAT_PAIRING_IGNORE;
     if (s_gap_forward_cb) {
-        s_gap_forward_cb(event, arg);
+        forwarded = s_gap_forward_cb(event, arg);
     }
 
     switch (event->type) {
@@ -343,19 +433,33 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "BLE connected");
         } else {
             ESP_LOGW(TAG, "Connect failed status=%d", event->connect.status);
+            atomic_store(&s_readvertise_pending, true);
         }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         /* 配对/加密结果: 0 成功, 其他为 SMP 错误码 */
         ESP_LOGW(TAG, "ENC_CHANGE status=%d", event->enc_change.status);
+        if (s_system_pairing && (event->enc_change.status ||
+            ble_prov_link_authorized(event->enc_change.conn_handle))) ble_prov_close_pairing();
         break;
+    case BLE_GAP_EVENT_PASSKEY_ACTION: {
+        if (!s_system_pairing) break;
+        struct ble_sm_io input = { .action = BLE_SM_IOACT_DISP };
+        if (event->passkey.params.action != BLE_SM_IOACT_DISP ||
+            !ble_prov_open_pairing() ||
+            !ble_prov_pairing_pin(&input.passkey) ||
+            ble_sm_inject_io(event->passkey.conn_handle, &input) != 0) {
+            ble_prov_close_pairing();
+            ble_gap_terminate(event->passkey.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        break;
+    }
     case BLE_GAP_EVENT_REPEAT_PAIRING:
-        ESP_LOGW(TAG, "REPEAT_PAIRING from peer");
-        /* ble_ct 回调已删除旧绑定; 这里必须返回 RETRY,
-         * 否则返回值覆盖 ble_ct 的 RETRY 为 IGNORE,
-         * NimBLE 会静默忽略配对请求导致配对卡死 */
-        return BLE_GAP_REPEAT_PAIRING_RETRY;
+        /* NimBLE rechecks the old bond immediately on RETRY. */
+        return forwarded == BLE_GAP_REPEAT_PAIRING_RETRY ?
+            BLE_GAP_REPEAT_PAIRING_RETRY : BLE_GAP_REPEAT_PAIRING_IGNORE;
     case BLE_GAP_EVENT_DISCONNECT:
+        if (s_system_pairing) ble_prov_close_pairing();
         /* reason 0x13=对端主动断开, 0x08/0x3e=连接超时, 0x16=本端断开,
          * 0x22=LL响应超时(controller/host 未及时响应) */
         ESP_LOGW(TAG, "BLE disconnected reason=0x%02x", event->disconnect.reason);
@@ -365,14 +469,24 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_pending_ssid[0] = '\0';
         s_pending_password[0] = '\0';
         strlcpy(s_status_cache, "waiting", sizeof(s_status_cache));
-        if (!atomic_load(&s_advertising_enabled) || atomic_load(&s_ota_suspended)) break;
-        s_state = BLE_PROV_RUNNING;
-        start_advertising();
+        atomic_store(&s_readvertise_pending, true);
         break;
     default:
         break;
     }
     return 0;
+}
+
+void ble_prov_poll(void)
+{
+    /* Recover advertising from the app task after GAP finishes clearing the link. */
+    if (!atomic_load(&s_readvertise_pending) || !ble_prov_host_acquire()) return;
+    if (atomic_exchange(&s_readvertise_pending, false) &&
+        atomic_load(&s_advertising_enabled) && !ble_prov_is_connected() &&
+        !ble_gap_adv_active()) {
+        start_advertising();
+    }
+    ble_prov_host_release();
 }
 
 static void host_start_error(void)
@@ -448,6 +562,7 @@ static void nimble_host_reset(int reason)
 
 static void nimble_host_sync(void)
 {
+    atomic_store(&s_readvertise_pending, false);
     atomic_store(&s_host_sync_complete, false);
     atomic_store(&s_host_ready, false);
     int rc = ble_hs_util_ensure_addr(0);
@@ -545,7 +660,7 @@ static void mqtt_barrier_cleanup(void)
 int ble_prov_weather_restore_block(void)
 {
 #if defined(CONFIG_IDF_TARGET_ESP32C3) && defined(CONFIG_BT_CTRL_BLE_MAX_ACT_EFF) && \
-    CONFIG_BT_CTRL_BLE_MAX_ACT_EFF <= 2 && CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE <= 4096 && \
+    CONFIG_BT_CTRL_BLE_MAX_ACT_EFF <= 2 && CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE <= 6144 && \
     CONFIG_BT_NIMBLE_MAX_CONNECTIONS == 1 && !defined(CONFIG_BT_NIMBLE_ROLE_CENTRAL) && \
     !defined(CONFIG_BT_NIMBLE_ROLE_OBSERVER)
     /* Admit a weather-only restart for this bounded C3 peripheral profile.
@@ -614,15 +729,13 @@ static bool start_host_locked(const char *device_sn, const char *fw_version)
     ble_hs_cfg.reset_cb = nimble_host_reset;
     ble_hs_cfg.sync_cb = nimble_host_sync;
 
-    /* 安全配置（参考 Arduino NimBLE 默认行为）：
-     * - 不强制 MITM：sm_io_cap=NO_IO 只能用 Just Works，不支持 MITM
-     * - 允许绑定：手机端发起配对时保存密钥（需 NVS_PERSIST 持久化）
-     * - 不主动发起安全请求：由手机端在需要时触发
-     */
-    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+    /* The inverter panel has a display for Passkey Entry. Other products
+     * keep their existing I/O capability and bonding behavior. */
+    ble_hs_cfg.sm_io_cap = s_system_pairing ? BLE_SM_IO_CAP_DISP_ONLY : BLE_SM_IO_CAP_NO_IO;
     ble_hs_cfg.sm_bonding = 1;
-    ble_hs_cfg.sm_mitm = 0;
+    ble_hs_cfg.sm_mitm = s_system_pairing;
     ble_hs_cfg.sm_sc = 1;
+    if (s_system_pairing) ble_hs_cfg.sm_sc_only = 1;
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 

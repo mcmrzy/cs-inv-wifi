@@ -25,14 +25,17 @@ idf_component_register(
   "${BASE}/direct/direct_iap.c"
   "${BASE}/direct/direct_display_sample.c"
   "${BASE}/direct/direct_display_events.c"
+  "${BASE}/direct/direct_gfx.c"
   "${BASE}/direct/direct_lcd_codec.c"
   "${CMAKE_CURRENT_LIST_DIR}/direct_panel.c"
   "${CMAKE_CURRENT_LIST_DIR}/direct_ui.c"
   "${CMAKE_CURRENT_LIST_DIR}/panel_lvgl.c"
   "${CMAKE_CURRENT_LIST_DIR}/panel_firmware_catalog.c"
   "${CMAKE_CURRENT_LIST_DIR}/panel_weather.c"
+  "${CMAKE_CURRENT_LIST_DIR}/panel_servers.c"
+  "${CMAKE_CURRENT_LIST_DIR}/panel_endpoint_migration.c"
+  "${CMAKE_CURRENT_LIST_DIR}/panel_endpoint_codec.c"
   "${CMAKE_CURRENT_LIST_DIR}/panel_home_art.c"
-  "${BASE}/direct/direct_boot_logo.c"
   "${BASE}/direct/direct_home.c"
   "${CMAKE_CURRENT_LIST_DIR}/direct_ui_locale.c"
   "${CMAKE_CURRENT_LIST_DIR}/../main/panel_fonts.c"
@@ -66,6 +69,9 @@ idf_component_register(
   "${BASE}/wifi/sntp_sync.c"
   "${BASE}/telemetry/cs_protocol.c"
   "${CMAKE_CURRENT_LIST_DIR}/full_modbus_map.c"
+  "${CMAKE_CURRENT_LIST_DIR}/energy_lease.c"
+  "${CMAKE_CURRENT_LIST_DIR}/panel_energy.c"
+  "${CMAKE_CURRENT_LIST_DIR}/panel_history.c"
   "${CMAKE_CURRENT_LIST_DIR}/../main/panel_bus.c"
   "${CMAKE_CURRENT_LIST_DIR}/../main/panel_control.c"
   "${CMAKE_CURRENT_LIST_DIR}/../main/panel_settings_query.c"
@@ -98,6 +104,8 @@ idf_component_register(
         nvs_flash
         esp_driver_usb_serial_jtag
         esp_driver_rmt
+        esp_driver_gptimer
+        esp_driver_i2s
         esp_driver_ledc
         vfs
         spi_flash
@@ -129,13 +137,73 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC FIRMWARE_VERSION="${PROJECT_V
 target_include_directories(${COMPONENT_LIB} PRIVATE "${CMAKE_BINARY_DIR}/generated")
 # Preserve application space in the existing 4 MB OTA layout.
 target_compile_options(${COMPONENT_LIB} PRIVATE -Oz)
+if((PANEL_BMS_GATEWAY_TEST AND NOT PANEL_BMS_VOLTAGE_TEST) OR PANEL_BMS_DIAGNOSTIC OR PANEL_BUZZER_DIAGNOSTIC)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PANEL_OTA_BENCH=1)
+endif()
 if(PANEL_BMS_DIAGNOSTIC)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE PANEL_BMS_DIAGNOSTIC=1)
     target_sources(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/bms_diagnostics.c")
     target_compile_options(${COMPONENT_LIB} PRIVATE -fstack-usage)
+endif()
+if(PANEL_BMS_GATEWAY OR PANEL_BMS_GATEWAY_TEST)
+    if(NOT CONFIG_ESP_CONSOLE_NONE OR NOT CONFIG_ESP_CONSOLE_SECONDARY_NONE)
+        message(FATAL_ERROR "The BMS gateway requires both consoles disabled for the USB GPIOs")
+    endif()
+    if(NOT CONFIG_I2S_ISR_IRAM_SAFE)
+        message(FATAL_ERROR "The BMS gateway requires cache-safe I2S DMA idle clearing")
+    endif()
+    # The gateway RX and the RGB TX share one ESP32-C3 RMT interrupt source.
+    if(NOT CONFIG_RMT_RX_ISR_CACHE_SAFE OR NOT CONFIG_RMT_TX_ISR_CACHE_SAFE)
+        message(FATAL_ERROR "The BMS gateway and RGB LEDs require a shared cache-safe RMT interrupt")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE PANEL_BMS_GATEWAY_ENABLED=1 PANEL_USB_RTU=1)
+    if(PANEL_BMS_GATEWAY)
+        target_sources(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/panel_ha_udp.c")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE PANEL_USB_UNIFIED_RELEASE=1 PANEL_CVTE_OTA=1 PANEL_SLOT_REUSE=1)
+        # Keep the 4 MB OTA reserve. Avoid extra spill code and specialized
+        # copies of UI functions. Only the flash-only UI uses jump tables.
+        target_compile_options(${COMPONENT_LIB} PRIVATE -fno-caller-saves)
+        set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/direct_panel.c"
+            APPEND PROPERTY COMPILE_OPTIONS -fno-ipa-cp)
+        set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/../main/panel_ui.c"
+            APPEND PROPERTY COMPILE_OPTIONS -ftree-switch-conversion -fjump-tables)
+        # Retain warning diagnostics for boot, storage, UART and OTA. Omit
+        # routine LCD/network/command warnings on the console-free unified board.
+        set_source_files_properties(
+            "${CMAKE_CURRENT_LIST_DIR}/direct_panel.c"
+            "${CMAKE_CURRENT_LIST_DIR}/panel_preferences.c"
+            "${CMAKE_CURRENT_LIST_DIR}/full_alarm_service.c"
+            "${CMAKE_CURRENT_LIST_DIR}/mqtt_handler.c"
+            "${BASE}/mqtt/ota_mqtt_adapter.c"
+            "${CMAKE_CURRENT_LIST_DIR}/panel_backlight.c"
+            "${BASE}/ota/ble_ota.c"
+            "${BASE}/wifi/wifi_sta.c"
+            "${BASE}/telemetry/telemetry.c"
+            "${CMAKE_CURRENT_LIST_DIR}/panel_weather.c"
+            "${CMAKE_CURRENT_LIST_DIR}/cmd_handler.c"
+            PROPERTIES COMPILE_DEFINITIONS "LOG_LOCAL_LEVEL=1")
+        target_sources(${COMPONENT_LIB} PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../main/panel_cvte_ota.c")
+    endif()
+    target_sources(${COMPONENT_LIB} PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/bms_gateway_codec.c"
+        "${CMAKE_CURRENT_LIST_DIR}/bms_gateway_soft_uart.c")
 endif()
 
 
 
 
 set_source_files_properties("${BASE}/storage/offline_cache.c" PROPERTIES COMPILE_OPTIONS "-Oz;-Wframe-larger-than=1536;-Werror=frame-larger-than=1536")
+
+# The unified panel uses the console pins for the gateway. Keep WARN/ERROR
+# and the on-screen UART counters, omit verbose frame dumps in this profile.
+if(NOT PANEL_BMS_GATEWAY)
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/../main/panel_bus.c"
+        PROPERTIES COMPILE_DEFINITIONS "LOG_LOCAL_LEVEL=3")
+endif()
+if(NOT PANEL_BMS_GATEWAY)
+set_source_files_properties(
+    "${CMAKE_CURRENT_LIST_DIR}/direct_poll.c"
+    "${CMAKE_CURRENT_LIST_DIR}/full_alarm_service.c"
+    "${CMAKE_CURRENT_LIST_DIR}/panel_weather.c"
+    PROPERTIES COMPILE_DEFINITIONS "LOG_LOCAL_LEVEL=3")
+endif()

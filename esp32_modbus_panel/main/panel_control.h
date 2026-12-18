@@ -1,7 +1,7 @@
 #pragma once
 #include "panel_types.h"
 
-typedef enum { PANEL_IO_OK, PANEL_IO_EXCEPTION, PANEL_IO_ERROR, PANEL_IO_NAK } panel_io_result_t;
+typedef enum { PANEL_IO_OK, PANEL_IO_EXCEPTION, PANEL_IO_ERROR, PANEL_IO_NAK, PANEL_IO_TIMEOUT } panel_io_result_t;
 typedef struct {
     void *context;
     uint32_t (*now)(void *);
@@ -15,11 +15,12 @@ typedef struct {
 typedef enum { PANEL_CONTROL_IDLE, PANEL_CONTROL_WRITE, PANEL_CONTROL_MARKER,
                PANEL_CONTROL_ACTUAL, PANEL_CONTROL_FLAGS, PANEL_CONTROL_POWER_OUTPUT } panel_control_stage_t;
 typedef struct {
-    uint32_t last_write_ms, started_ms, next_io_ms,context_generation;
+    uint32_t last_write_ms, started_ms, next_io_ms, confirm_deadline_ms,context_generation;
     uint32_t output_first_ms,output_last_ms;
     uint16_t reg, value, actual_reg,marker_raw,actual_raw,readback_value;
     uint8_t output_samples;
-    bool have_write,marker_seen,actual_seen,readback_valid,require_opposite_output,output_started_opposite;
+    bool retrying_read;
+    bool have_write,marker_seen,actual_seen,readback_valid,output_started_opposite;
     panel_control_stage_t stage;
 } panel_control_t;
 /* begin performs admission only; each tick performs at most one UART request
@@ -40,6 +41,3 @@ bool panel_control_cancel(panel_control_t *,panel_snapshot_t *,const panel_contr
 /* Blocking compatibility wrapper; the live UART owner uses begin/tick. */
 void panel_control_write(panel_control_t *, panel_snapshot_t *, uint16_t reg,
                          uint16_t value, const panel_control_io_t *);
-
-/* -1 when output voltage cannot establish state, otherwise 0=off or 1=on. */
-int panel_power_output_state(const panel_snapshot_t *snapshot);

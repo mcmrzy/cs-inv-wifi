@@ -26,6 +26,9 @@
 #include "direct_protocol.h"
 #ifdef PANEL_FULL_DIRECT
 #include "full_modbus_map.h"
+#ifdef PANEL_CVTE_OTA
+#include "panel_cvte_ota.h"
+#endif
 #endif
 extern bool direct_dsp_get_measurement(RunParamDef *measurement, uint32_t *received_ms);
 extern bool direct_bms_get_summary(direct_bms_summary_t *summary);
@@ -156,6 +159,9 @@ static atomic_uint s_info_last_attempt;
 static atomic_bool s_info_pending = true;
 #ifdef PANEL_FULL_DIRECT
 static _Atomic(const char *) s_info_model_sent;
+#ifdef PANEL_CVTE_OTA
+static atomic_uint s_cvte_revision_sent;
+#endif
 static atomic_bool s_info_model_repeat;
 static atomic_bool s_info_model_enabled;
 static uint32_t s_last_model_probe;
@@ -230,6 +236,7 @@ static void hb_append(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
     }
 }
 
+#ifndef PANEL_FULL_DIRECT
 /* s16 负值钳 0 (2026-09-22 对照表契约: 市电/负载/充电功率与电流 <0 视为测量
  * 毛刺; App(10) ReadRunParam 本身不钳位, 钳位在 ESP 侧补齐)。
  * 注: heartbeat 的数值量程护栏已随 v3 原样转发一并移交服务端
@@ -239,6 +246,7 @@ static uint32_t hb_clamp0(int32_t v)
 {
     return (v < 0) ? 0u : (uint32_t)v;
 }
+#endif
 
 /* ---- heartbeat: ARM 运行参数原样转发 (v3, ESP 零解析) ----
  * 2026-09-22 起 ESP 不再做任何字段映射与量纲换算: ARM App(10) ReadRunParam
@@ -277,7 +285,7 @@ static void publish_heartbeat(const RunParamDef *p, const direct_bms_summary_t *
         bms_age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
         hb_append(buf, sizeof(buf), &pos,
                   ",\"bms_summary\":{\"layout\":%u,\"bytes\":[",
-                  (unsigned)DIRECT_BMS_SUMMARY_LAYOUT);
+                  (unsigned)bms->layout);
         for (unsigned i = 0; i < DIRECT_BMS_SUMMARY_SIZE; ++i) {
             hb_append(buf, sizeof(buf), &pos, i ? ",%u" : "%u", (unsigned)bms->bytes[i]);
         }
@@ -399,16 +407,25 @@ static void publish_info(const OnlyReadDataDef *o)
     if(esp_read_mac(raw_mac,ESP_MAC_WIFI_STA)!=0)return;
     snprintf(mac,sizeof(mac),"%02X:%02X:%02X:%02X:%02X:%02X",
              raw_mac[0],raw_mac[1],raw_mac[2],raw_mac[3],raw_mac[4],raw_mac[5]);
+#ifdef PANEL_FULL_DIRECT
+    /* Match ensure_sn(): compact records supersede legacy admin/factory SNs.
+     * The development fallback is never an authenticated panel identity. */
+    factory_panel_identity_t panel={0};
+    factory_result_t panel_status=factory_identity_panel_read(&panel,true);
+    if(panel_status==FACTORY_BUSY || revision!=factory_identity_revision())return;
+    bool override_pending=panel_status==FACTORY_OK &&
+                          (panel.pending_reboot || strcmp(panel.sn,g_device_sn)!=0);
+    bool actual_sn=panel_status==FACTORY_OK && !override_pending;
+#else
     char saved_sn[17]={0};
     bool have_admin_sn=factory_identity_admin_sn(saved_sn,sizeof(saved_sn));
     bool override_pending=have_admin_sn && strcmp(saved_sn,g_device_sn);
+#endif
     cJSON *obj=factory_info_json(g_device_sn,FIRMWARE_VERSION,mac,status,
                                status==FACTORY_OK ? &identity : NULL,
                                factory_identity_runtime_generation(),override_pending);
     if(!obj)return;
 #ifdef PANEL_FULL_DIRECT
-    bool actual_sn=(have_admin_sn && !override_pending) ||
-                   (status==FACTORY_OK && !strcmp(identity.sn,g_device_sn));
     atomic_store(&s_info_model_enabled,actual_sn);
     const char *registry_model=actual_sn?full_modbus_registry_model():NULL;
     /* The factory record describes this controller. The registry model is
@@ -416,6 +433,13 @@ static void publish_info(const OnlyReadDataDef *o)
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"model");
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"manufacturer");
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"firmware_dsp");
+#ifdef PANEL_CVTE_OTA
+    char cvte[32];
+    uint32_t cvte_rev=registry_model?panel_cvte_info(registry_model,cvte):0;
+    if(cvte_rev && !cJSON_AddStringToObject(obj,"firmware_dsp",cvte)){
+        cJSON_Delete(obj);return;
+    }
+#endif
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"rated_power");
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"device_type");
     cJSON_DeleteItemFromObjectCaseSensitive(obj,"dsp_protocol");
@@ -437,10 +461,13 @@ static void publish_info(const OnlyReadDataDef *o)
     if(result<0)ESP_LOGW(TAG,"controller identity info queue failed (%d)",result);
     else {
 #ifdef PANEL_FULL_DIRECT
-        if(registry_model){
-            const char *previous=atomic_exchange(&s_info_model_sent,registry_model);
-            atomic_store(&s_info_model_repeat,previous!=registry_model);
-        }
+        /* A query during a stale sample or lock contention may have sent
+         * false. Re-announce even when the same inverter is detected again. */
+#ifdef PANEL_CVTE_OTA
+        atomic_store(&s_cvte_revision_sent,cvte_rev);
+#endif
+        const char *previous=atomic_exchange(&s_info_model_sent,registry_model);
+        atomic_store(&s_info_model_repeat,registry_model && previous!=registry_model);
 #endif
         atomic_store(&s_info_revision_sent,revision);
         atomic_store(&s_info_pending,factory_identity_revision()!=revision);
@@ -456,7 +483,14 @@ static void publish_identity_changes(void)
        now-atomic_load(&s_info_last_attempt)>=1500U){
         s_last_model_probe=now;
         const char *model=full_modbus_registry_model();
-        if(model && (model!=atomic_load(&s_info_model_sent) || atomic_load(&s_info_model_repeat))){
+        bool changed=model!=atomic_load(&s_info_model_sent) || atomic_load(&s_info_model_repeat);
+#ifdef PANEL_CVTE_OTA
+        if(model){
+            uint32_t rev=panel_cvte_info(model,NULL);
+            if(rev && rev!=atomic_load(&s_cvte_revision_sent))changed=true;
+        }
+#endif
+        if(model && changed){
             publish_info(NULL);
             return;
         }
@@ -528,6 +562,10 @@ static const cfg_key_t s_cfg_keys[TELEMETRY_CONFIG_COUNT] = {
     [CTRL_PARAM_COUNT + FULL_MB_AUTO_FREQUENCY - FULL_MB_POWER_SAVING] = { "set_modbus_auto_frequency", 1 },
     [CTRL_PARAM_COUNT + FULL_MB_BATTERY_OPEN_ALARM - FULL_MB_POWER_SAVING] = { "set_modbus_battery_open_alarm", 1 },
     [CTRL_PARAM_COUNT + FULL_MB_INVERTER_MUTE - FULL_MB_POWER_SAVING] = { "set_modbus_inverter_mute", 1 },
+#define FULL_MB_READBACK_KEY(index, key, address, scale) \
+    [CTRL_PARAM_COUNT + FULL_MB_PANEL_##index - FULL_MB_POWER_SAVING] = { key, scale },
+    FULL_MB_PANEL_READBACKS(FULL_MB_READBACK_KEY)
+#undef FULL_MB_READBACK_KEY
 #endif
 };
 

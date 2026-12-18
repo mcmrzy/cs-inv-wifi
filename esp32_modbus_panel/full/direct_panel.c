@@ -1,9 +1,9 @@
 #include "direct_panel.h"
-#include "direct_splash.h"
 #include "arm_poll.h"
 #include "direct_lcd_codec.h"
 #include "direct_lcd_recovery.h"
 #include "panel_backlight.h"
+#include "full_alarm_service.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -57,6 +57,8 @@ static atomic_uint s_panel_stack_free;
 static atomic_uint s_panel_page, s_panel_key_events, s_panel_frames;
 #if !CONFIG_DIRECT_LCD_GPIO_SPI
 static spi_device_handle_t s_lcd;
+/* Only the display task changes the clock, between completed transfers. */
+static uint32_t s_lcd_clock_hz=CONFIG_DIRECT_LCD_SPI_CLOCK_HZ;
 #endif
 
 
@@ -89,12 +91,23 @@ static uint32_t now_ms(void)
 
 static void panel_stage(panel_stage_t stage)
 {
-    atomic_store(&s_panel_stage_ms, now_ms());
+    if(LOG_LOCAL_LEVEL<ESP_LOG_WARN)return;
+    uint32_t now=now_ms();
+    unsigned previous=atomic_load(&s_panel_stage);
+    uint32_t elapsed=now-atomic_load(&s_panel_stage_ms);
+    if(elapsed>=500U && (previous==PANEL_INPUT || previous==PANEL_SNAPSHOT || previous==PANEL_RENDER)){
+        ESP_LOGW(TAG,"LCD_SLOW stage=%s elapsed_ms=%lu page=%u row=%u tx=%u errors=%u",
+                 previous==PANEL_INPUT?"INPUT":previous==PANEL_SNAPSHOT?"SNAPSHOT":"RENDER",
+                 (unsigned long)elapsed,atomic_load(&s_panel_page),atomic_load(&s_panel_row),
+                 atomic_load(&s_spi_transfers),atomic_load(&s_lcd_tx_errors));
+    }
+    atomic_store(&s_panel_stage_ms, now);
     atomic_store(&s_panel_stage, stage);
 }
 
 void direct_panel_diagnostic_tick(void)
 {
+    if(LOG_LOCAL_LEVEL<ESP_LOG_WARN)return;
     static uint32_t next_report_ms;
     const uint32_t now = now_ms();
     if ((int32_t)(now - next_report_ms) < 0) return;
@@ -158,9 +171,13 @@ void direct_panel_prepare_boot(void)
 
 static void tx(bool data, const void *bytes, size_t count)
 {
-    atomic_store(&s_spi_bytes, (unsigned)count);
-    atomic_store(&s_spi_started_ms, now_ms());
-    atomic_store(&s_spi_active, true);
+    /* The console-free release compiles out LCD_DIAG. Skip its per-transfer
+     * timing work too, keeping the error counter and recovery path live. */
+    if(LOG_LOCAL_LEVEL>=ESP_LOG_WARN){
+        atomic_store(&s_spi_bytes, (unsigned)count);
+        atomic_store(&s_spi_started_ms, now_ms());
+        atomic_store(&s_spi_active, true);
+    }
 #if CONFIG_DIRECT_LCD_GPIO_SPI
     const uint8_t *src = bytes;
     if (direct_lcd_cs_toggles(CONFIG_DIRECT_LCD_CS_PIN,CONFIG_DIRECT_LCD_CS_FIXED_LOW))
@@ -200,16 +217,25 @@ static void tx(bool data, const void *bytes, size_t count)
 #else
     gpio_set_level(CONFIG_DIRECT_LCD_DC_PIN, data);
     esp_rom_delay_us(2);
-    spi_transaction_t t = {.length = count * 8U, .tx_buffer = bytes};
+    /* Five 1/4-byte address-window transfers precede every pixel strip.
+     * Keep these in the transaction instead of bouncing unaligned stack data. */
+    spi_transaction_t t = {.length = count * 8U};
+    if(count<=sizeof(t.tx_data)){
+        t.flags=SPI_TRANS_USE_TXDATA;
+        memcpy(t.tx_data,bytes,count);
+    }else t.tx_buffer=bytes;
 #endif
+    t.override_freq_hz=s_lcd_clock_hz;
     esp_err_t err = spi_device_polling_transmit(s_lcd, &t);
     if (err != ESP_OK) {
         s_lcd_tx_errors++;
         ESP_LOGE(TAG, "LCD SPI: %s", esp_err_to_name(err));
     }
 #endif
-    atomic_store(&s_spi_active, false);
-    atomic_fetch_add(&s_spi_transfers, 1);
+    if(LOG_LOCAL_LEVEL>=ESP_LOG_WARN){
+        atomic_store(&s_spi_active, false);
+        atomic_fetch_add(&s_spi_transfers, 1);
+    }
 }
 
 static void command(uint8_t c) { tx(false, &c, 1); }
@@ -388,30 +414,6 @@ failed:
 }
 
 #include "full_panel_runtime.inc"
-
-uint16_t *direct_panel_band_buffer(void)
-{
-    return s_strip_pixels;
-}
-
-void direct_panel_show_band(int y, uint16_t *pixels)
-{
-    if (!pixels || y < 0 || y + 16 > LCD_H) return;
-    atomic_store(&s_panel_row, (unsigned)y);
-    /* The panel RAM path is big endian; swap in place like panel_render does. */
-    for (size_t i = 0; i < (size_t)LCD_W * 16; ++i)
-        pixels[i] = (uint16_t)((pixels[i] >> 8) | (pixels[i] << 8));
-    window(0, y, LCD_W, 16);
-#if CONFIG_DIRECT_LCD_GPIO_SPI
-    const size_t bytes=sizeof(uint16_t)*(size_t)LCD_W*16;
-    for(size_t at=0;at<bytes;at+=512){
-        size_t left=bytes-at;
-        tx(true,(const uint8_t*)pixels+at,left<512?left:512);
-    }
-#else
-    tx(true, pixels, sizeof(uint16_t) * (size_t)LCD_W * 16);
-#endif
-}
 
 void direct_panel_enable_display(void)
 {
@@ -599,7 +601,9 @@ void direct_panel_init(void)
      * The panel task owns the only sequence: clear -> splash -> first UI.
      * Do not paint a home-page banner before the brand animation. */
     panel_stage(s_panel_initialized?PANEL_TASK_WAIT:PANEL_FAILED);
-    if (xTaskCreate(panel_task, "direct_panel", 6144, NULL, 3, NULL) != pdPASS) {
+    /* Share time slices with the key scanner, main loop and MQTT. Weather
+     * and cache replay run below this task. Keep the USB collector above it. */
+    if (xTaskCreate(panel_task, "direct_panel", 6144, NULL, 5, NULL) != pdPASS) {
         panel_stage(PANEL_FAILED);
         ESP_LOGE(TAG, "panel task allocation failed");
     }

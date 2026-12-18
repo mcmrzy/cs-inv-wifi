@@ -2,6 +2,13 @@
 #define OTA_SERVICE_H
 
 #include <stdbool.h>
+#include <string.h>
+
+static inline bool ota_download_url_supported(const char *url)
+{
+    return url && ((!strncmp(url, "http://", 7) && url[7]) ||
+                   (!strncmp(url, "https://", 8) && url[8]));
+}
 #include <stddef.h>
 #include <stdint.h>
 
@@ -126,6 +133,10 @@ OtaResult ota_service_start_local(const OtaManifest* manifest,
 OtaResult ota_service_cancel(const char* task_id);
 
 bool ota_service_get_snapshot(OtaSnapshot* snapshot);
+#ifdef PANEL_FULL_DIRECT
+/* Nonblocking view for the panel task. Each output is optional. */
+bool ota_service_try_get_panel_status(OtaSnapshot *snapshot, bool *upgrading, bool *admin_busy);
+#endif
 bool ota_service_is_busy(void);
 bool ota_service_admin_begin(void);
 void ota_service_admin_end(void);

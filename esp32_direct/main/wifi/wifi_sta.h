@@ -28,6 +28,9 @@ bool wifi_sta_try_init(void);
 bool wifi_sta_connect(const char *ssid, const char *pass);
 
 /* 是否已获取 IP */
+#ifdef PANEL_FULL_DIRECT
+void wifi_sta_poll_recovery(void);
+#endif
 bool wifi_sta_is_connected(void);
 
 /* 主动断开 (停止自动重连); 配网失败后用于停止持续重试 */

@@ -30,6 +30,11 @@
 #include "esp_system.h"
 #include "esp_tls_errors.h"
 #include "esp_timer.h"
+#if defined(PANEL_FULL_DIRECT) && defined(ESP_PLATFORM)
+#include "panel_servers.h"
+#include "panel_endpoint_migration.h"
+#include "esp_crt_bundle.h"
+#endif
 #ifdef PANEL_FULL_DIRECT
 #include "mbedtls/ssl.h"
 #endif
@@ -471,7 +476,22 @@ bool mqtt_init(MQTTMessageHandler msg_handler)
     char broker_host[64] = MQTT_DEFAULT_HOST;
     uint16_t broker_port = MQTT_DEFAULT_PORT;
     storage_get_mqtt(broker_host, sizeof(broker_host), &broker_port);
-    const bool fallback_allowed = strcmp(broker_host, MQTT_DEFAULT_HOST) == 0;
+    bool custom_broker = false;
+#if defined(PANEL_FULL_DIRECT) && defined(ESP_PLATFORM)
+    const panel_servers_t *servers=panel_servers_active();
+    if(servers->mqtt_host[0])strlcpy(broker_host,servers->mqtt_host,sizeof(broker_host));
+    if(servers->mqtt_port)broker_port=servers->mqtt_port;
+    custom_broker=servers->mqtt_host[0] || servers->mqtt_port;
+#if CONFIG_PANEL_ENDPOINT_MIGRATION
+    panel_endpoint_t endpoint;
+    if(panel_endpoint_migration_route(&endpoint)){
+        strlcpy(broker_host,endpoint.host,sizeof(broker_host));
+        broker_port=endpoint.port;
+        custom_broker=true;
+    }
+#endif
+#endif
+    const bool fallback_allowed = !custom_broker && strcmp(broker_host, MQTT_DEFAULT_HOST) == 0;
     atomic_store(&g_broker_fallback_allowed, fallback_allowed);
     const char *connect_host = mqtt_broker_route_select(
         broker_host, MQTT_DEFAULT_HOST, MQTT_DEFAULT_FALLBACK_IP,
@@ -501,12 +521,21 @@ bool mqtt_init(MQTTMessageHandler msg_handler)
             .retain = 1,
         },
         /* 自有固定服务器: 不配置 CA, 配合 CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY 跳过证书验证 (TLS 加密仍在; OTA 固件有 Ed25519 签名兜底) */
-        .broker.verification.skip_cert_common_name_check = true,
+#if defined(PANEL_FULL_DIRECT) && defined(ESP_PLATFORM)
+        .broker.verification.crt_bundle_attach = custom_broker?esp_crt_bundle_attach:NULL,
+#endif
+        .broker.verification.skip_cert_common_name_check = !custom_broker,
         .network.reconnect_timeout_ms = 10000,
         /* The main loop arbitrates BLE/TLS memory before every attempt. An
          * SDK auto-reconnect would bypass that gate after BLE is restored. */
         .network.disable_auto_reconnect = true,
+#ifdef PANEL_FULL_DIRECT
+        /* The panel can reconnect over high-latency links. Give TLS and
+         * QoS 1 retransmits time to make progress before dropping the session. */
+        .network.timeout_ms = 20000,
+#else
         .network.timeout_ms = 10000,
+#endif
         .session.keepalive = MQTT_KEEPALIVE,
         .task.stack_size = MQTT_TASK_STACK_SIZE,
 #ifdef PANEL_FULL_DIRECT
@@ -623,7 +652,7 @@ void mqtt_poll_connection(void)
     /* IDF can exit its task on transport-allocation failure without sending
      * ERROR/DISCONNECTED. Before BEFORE_CONNECT there is no socket or DNS
      * operation in the silent-failure case. Once transport is entered, IDF
-     * owns its explicit 10-second network timeout. */
+     * owns the configured network timeout. */
     if (!atomic_load(&g_mqtt_connecting) ||
         atomic_load(&g_transport_entered)) return;
     const int64_t now = esp_timer_get_time() / 1000;

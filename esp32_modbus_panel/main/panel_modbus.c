@@ -107,10 +107,14 @@ bool panel_mb_feed(panel_mb_stream_t *stream, uint8_t byte, uint8_t address,
             if (available < 3 || p[2] != count * 2U) continue;
             length = 5U + p[2];
         }
-        if (available < length || panel_mb_crc(p, length) != 0) continue;
+        if (available < length) continue;
         if (!exception && function == 0x10 &&
             (get16(p + 2) != start || get16(p + 4) != count)) continue;
         if (exception && (p[2] == 0 || p[2] > 0x0b)) continue;
+        if (panel_mb_crc(p, length) != 0) {
+            stream->bad_crc = true;
+            continue;
+        }
         memset(reply, 0, sizeof *reply);
         reply->function = function;
         reply->start = start;

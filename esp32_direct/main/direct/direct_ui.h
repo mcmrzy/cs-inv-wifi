@@ -6,6 +6,10 @@
 #include "direct_protocol.h"
 #include "ota_service.h"
 #include "direct_battery_config.h"
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+#include "panel_usb_mode.h"
+#include "panel_usb_upgrade.h"
+#endif
 
 #define DIRECT_UI_ROWS 9
 #define DIRECT_UI_PARAMETER_PAGES 5
@@ -20,7 +24,7 @@ typedef struct {
 } direct_inverter_battery_t;
 typedef enum { UI_HOME, UI_MENU, UI_CONFIG, UI_PARAMETERS, UI_ALARM,
                UI_BMS, UI_HELP, UI_TIME, UI_FACTORY, UI_APPEARANCE, UI_SUBMENU, UI_REVIEW, UI_UPGRADE, UI_PRODUCTION, UI_PHONE_SETUP,
-               UI_BATTERY, UI_BATTERY_REVIEW, UI_WIFI, UI_WEATHER, UI_BMS_PROTOCOL } direct_ui_page_t;
+               UI_BATTERY, UI_BATTERY_REVIEW, UI_WIFI, UI_WEATHER, UI_BMS_PROTOCOL, UI_USB_MODE, UI_GATEWAY_WIRING, UI_FLOW_STATUS, UI_HA } direct_ui_page_t;
 typedef enum { UI_ACT_NONE, UI_ACT_REFRESH, UI_ACT_WRITE, UI_ACT_LCD_RESET,
                UI_ACT_RESTART, UI_ACT_LOCAL_RESET, UI_ACT_SET_TIME,
                UI_ACT_APPEARANCE_PREVIEW, UI_ACT_APPEARANCE_SAVE,
@@ -34,6 +38,41 @@ typedef struct {
     bool bms_no_reply;
     uint8_t bms_protocol;
     uint8_t bms_detection;
+#ifdef PANEL_USB_UNIFIED_RELEASE
+    const char *pylon_dump;
+    uint32_t ha_ipv4;
+    bool ha_enabled;
+#endif
+#ifdef PANEL_FULL_DIRECT
+    uint8_t usb_mode;
+    uint8_t bms_gateway_state;
+    bool usb_mode_ready;
+    bool usb_upgrading,usb_upgrade_ready;
+#endif
+#ifdef PANEL_BMS_GATEWAY_ENABLED
+    uint8_t usb_mode_preference;
+    panel_usb_upgrade_stats_t usb_stats;
+    uint8_t gateway_wiring;
+    uint8_t gateway_inverter_bms;
+    uint32_t gateway_rx_captures,gateway_rx_retries,gateway_pylon_queries,gateway_pylon_replies;
+    uint32_t gateway_tx_failures[PANEL_GATEWAY_TX_RESULT_COUNT];
+    panel_gateway_61_t gateway_analog;
+    char gateway_last_reply[3];
+    char gateway_command_reply[3][3];
+    char gateway_pad_result[3];
+    uint16_t gateway_pad_baud;
+    bool gateway_2ku, gateway_3ku, gateway_loss_known, gateway_loss;
+#ifdef PANEL_BMS_VOLTAGE_TEST
+    uint16_t bench_dv,bench_seconds;
+    uint32_t bench_replies;
+    bench_check_t bench_check;
+    bench_rx_view_t bench_rx;
+#endif
+    uint8_t gateway_management_status;
+    char gateway_management[11];
+    panel_gateway_rx_trace_t gateway_trace;
+    char inverter_bms_protocol[24];
+#endif
     direct_inverter_battery_t inverter_battery;
     uint32_t bms_age_ms;
     uint32_t measurement_age_ms; /* LCD last actual 04 reception age, UINT32_MAX if none. */
@@ -51,6 +90,8 @@ typedef struct {
     uint32_t factory_keys;
     bool factory_write_enabled;
     bool theme_light, language_zh;
+    uint8_t night,home_focus;
+    uint32_t today_pv_wh;
     bool phone_setup_needed;
     uint16_t config[CONFIG_PARAM_MAX_INDEX];
     bool valid[CONFIG_PARAM_MAX_INDEX], writable[CONFIG_PARAM_MAX_INDEX];
@@ -69,6 +110,10 @@ typedef struct {
     uint8_t menu_selected, submenu_selected, group_selected[DIRECT_UI_GROUPS];
     uint8_t quick_detail[4], quick_selected[4];
     bool editing, pending, confirm, dirty;
+#ifdef PANEL_BMS_VOLTAGE_TEST
+    bool bench_wait,bench_review,bench_usb_prompt;
+    uint32_t bench_last;
+#endif
     bool appearance_theme, appearance_language;
     uint16_t draft;
     uint32_t last_left_ms;

@@ -11,11 +11,12 @@ shared = panel.parent / 'esp32_direct'
 script = (shared/'tests/cloud_command_replay_test.py').read_text(encoding='utf-8')
 script = script.replace("source = (ROOT / 'main/telemetry/cmd_handler.c').read_text(encoding='utf-8')",
                         "source = Path("+repr(str(panel/'full/cmd_handler.c'))+").read_text(encoding='utf-8')")
-script = script.replace('#include "../tests/battery_command_host.h"', '''#define FULL_MB_AC_POWER_INDEX 0xff00U
-#define FULL_MB_POWER_SAVING 0xff10U
-#define FULL_MB_AUTO_FREQUENCY 0xff11U
-#define FULL_MB_BATTERY_OPEN_ALARM 0xff12U
-#define FULL_MB_INVERTER_MUTE 0xff13U
+# Use the panel's actual selector enum without pulling in the ESP-IDF UI types.
+mapping = (panel/'full/full_modbus_map.h').read_text(encoding='utf-8')
+selectors = mapping[mapping.index('#define FULL_MB_AC_POWER_INDEX'):mapping.index('#define FULL_MB_CLOUD_CONFIG_COUNT')]
+(panel/'tmp').mkdir(exist_ok=True)
+(panel/'tmp/legacy_panel_selectors.h').write_text(selectors, encoding='utf-8')
+script = script.replace('#include "../tests/battery_command_host.h"', '''#include "legacy_panel_selectors.h"
 #define FULL_WRITE_UNCONFIRMED (-22)
 #define FULL_WRITE_PROTOCOL_ACCEPTED (-23)
 static void ble_ct_cmd_on_write_protocol_accepted(uint32_t token,const char *id){(void)token;(void)id;}''')

@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>CSERGY · 生产服务工作台</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="serial.js" defer></script>
+  <script src="catalog.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#production" aria-label="CSERGY 生产服务工作台">
+        <span class="brand-name">CSERGY</span>
+        <span class="brand-detail">辰烁科技 · 生产服务</span>
+      </a>
+      <nav id="navigation" aria-label="工作场景">
+        <a href="#production" data-page="production" aria-current="page">生产</a>
+        <a href="#fault" data-page="fault" aria-label="故障与返修">故障</a>
+        <a href="#change" data-page="change">变更</a>
+        <a href="#archive" data-page="archive">档案</a>
+        <a href="#catalog" data-page="catalog">板卡与整机</a>
+        <a href="#data" data-page="data">数据</a>
+      </nav>
+      <div class="station-foot"><span class="connection-dot" id="connection-dot"></span><span id="station-connection">正在连接本机工位</span></div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <div><p class="eyebrow">生产服务工作台</p><h1 id="page-title">生产</h1></div>
+        <div class="device-picker">
+          <label for="station-port">USB 串口</label>
+          <div class="button-row"><select id="station-port"><option value="">请选择</option></select><button type="button" id="refresh-ports">刷新串口</button><button type="button" id="read-device">识别设备</button><button type="button" id="read-rom">读取芯片 MAC</button></div>
+          <span class="muted" id="connected-device"></span>
+          <span class="muted" id="browser-flash-note" hidden>空白板用「读取芯片 MAC」识别。批量烧录时，等待当前板读回复核后再换板。</span>
+        </div>
+      </header>
+      <div id="feedback" class="notice" role="status" aria-live="polite" hidden></div>
+      <section data-view="production" aria-labelledby="page-title">
+        <form id="production-form" class="work-grid">
+          <div class="work-main">
+            <article class="card sn-card">
+              <div class="card-top"><h2>SN 工单</h2></div>
+              <div class="field-grid">
+                <label>来源<select id="sn-source" name="source"><option value="structured">按编码规则生成</option><option value="import">导入 SN 列表</option><option value="range">从起始 SN 递增</option></select></label>
+                <label>默认逆变器通讯型号<select name="model" data-models required></select></label>
+                <label>设备型号<select name="device_model" data-device-models></select></label>
+                <label>烧录板卡<select id="production-board"><option value="">未选择</option></select></label>
+                <label>板卡版本<select id="production-board-version"><option value="">未选择</option></select></label>
+              </div>
+              <div class="field-grid sn-fields" data-sn-group="structured">
+                <label>厂商类型<select name="manufacturer_type" id="sn-manufacturers"></select></label>
+                <label>厂区编号<select name="site" id="sn-sites"></select></label>
+                <label>客户国家 / 地区<select name="country" id="sn-countries"></select></label>
+                <label>客户等级<select name="grade" id="sn-grades"></select></label>
+                <label>客户流水（同批固定）<input name="customer_start" value="001" inputmode="numeric" maxlength="3"></label>
+                <label>生产序列起始<input name="sequence_start" value="00001" inputmode="numeric" maxlength="5"></label>
+                <label>生产年份<select name="year" id="sn-years"></select></label>
+                <label>生产月份<select name="month" id="sn-months"></select></label>
+              </div>
+              <div class="field-grid" data-sn-group="range" hidden><label class="full">起始 SN<input name="first_sn" maxlength="16" placeholder="15 位主体或 16 位完整 SN"></label></div>
+              <div class="field-grid" data-sn-group="import" hidden><label class="full">CSV 或 TXT 文件<input type="file" accept=".csv,.txt" id="sn-file"></label><label class="full">粘贴 SN 列表 / CSV<textarea id="sn-text" rows="4" placeholder="每行一个 SN，或粘贴带 sn、model、mac 列名的 CSV"></textarea></label></div>
+              <div class="field-grid">
+                <label id="sn-quantity">生成数量<input type="number" name="count" min="1" max="9999" value="1"></label>
+              </div>
+            </article>
+            <details class="card disclosure" open>
+              <summary><span><strong>出厂默认参数</strong><small>通信、显示和产线模板</small></span></summary>
+              <div class="field-grid inline-actions">
+                <label>生产模板<input id="template-name" list="production-templates" placeholder="选择或输入名称"><datalist id="production-templates"></datalist></label>
+                <div class="button-row end"><button type="button" id="apply-template">应用模板</button><button type="button" id="save-template">保存模板</button></div>
+              </div>
+              <div class="field-grid three">
+                <label>LED 亮度（%）<input type="number" name="led_percent" min="0" max="100" value="50" required></label>
+                <label>屏幕亮度（%）<input type="number" name="display_brightness" min="10" max="100" value="100"></label>
+                <div>
+                  <label>自动息屏<select name="display_timeout" data-timeouts aria-describedby="production-timeout-note"></select></label>
+                  <p class="muted" id="production-timeout-note" hidden></p>
+                  <button type="button" id="select-timeout-firmware" hidden>改用支持息屏设置的固件</button>
+                </div>
+                <label>接线方式<select name="uart_wiring" data-wiring></select></label>
+                <label>Modbus 地址<input type="number" name="address" min="1" max="247" value="1" required></label>
+                <label>波特率<select name="baud" data-bauds></select></label>
+                <label>校验方式<select name="parity" data-parity></select></label>
+              </div>
+              <details>
+                <summary>网络与服务地址</summary>
+                <div class="field-grid">
+                  <label>MQTT 主机<input name="mqtt_host"></label><label>MQTT 端口<input type="number" name="mqtt_port" min="1" max="65535"></label>
+                  <label>天气预报服务<input type="url" name="weather_forecast_url"></label><label>城市查询服务<input type="url" name="weather_city_url"></label>
+                  <label>定位查询服务<input type="url" name="weather_location_url"></label><label>OTA 下载源（可选）<input type="url" name="ota_origin" placeholder="留空时使用升级清单提供的地址"></label>
+                </div>
+              </details>
+            </details>
+            <details class="card disclosure">
+              <summary><span><strong>生产资料</strong><small>硬件版本、工单、批次和备注</small></span></summary>
+              <div class="field-grid three">
+                <label>面板硬件代号<input name="hardware_code" maxlength="15" placeholder="最多 15 个 ASCII 字符"></label>
+                <label>面板硬件版本<input name="hw_controller" maxlength="15" placeholder="按实际板卡填写"></label>
+                <label>通讯板硬件版本<input name="hw_comm" maxlength="15" placeholder="按实际板卡填写"></label>
+                <label>整机硬件版本<input name="hw_system" maxlength="15" placeholder="按实际整机填写"></label>
+                <label>逆变器板硬件版本<input name="hw_dsp" maxlength="15" placeholder="按实际板卡填写"></label>
+                <label>逆变器软件版本<input name="inverter_version" maxlength="80"></label>
+                <label>面板软件版本<input name="expected_firmware" placeholder="选择固件后显示版本"></label>
+                <label>生产批次<input name="batch"></label>
+                <label>工单号<input name="work_order"></label>
+                <label>工位编号<input name="station_id"></label>
+                <label>操作员<input name="operator"></label>
+                <label class="full">备注<textarea name="remarks" rows="2" maxlength="500"></textarea></label>
+              </div>
+            </details>
+            <details class="card disclosure">
+              <summary><span><strong>固件与烧录</strong><small>选择已上传固件和烧录参数</small></span></summary>
+              <div class="field-grid">
+                <label>本次使用固件<select name="firmware" id="firmware-choice"></select></label>
+                <label>烧录速率<select name="flash_baud" data-flash-bauds></select></label>
+                <label>上传固件类型<select id="firmware-kind"><option value="app">应用 BIN</option><option value="merged">4 MB 合并 BIN</option><option value="zip">完整固件 ZIP</option></select></label>
+                <div><label>选取固件文件<input type="file" id="firmware-file" accept=".bin,.zip"></label><button type="button" id="upload-firmware">上传到工位</button></div>
+                <label class="check"><input type="checkbox" name="first_install">首次装机 / 分区迁移</label>
+              </div>
+            </details>
+          </div>
+          <aside class="work-aside" id="production-worker">
+            <article class="card run-card">
+              <h2>工单进度</h2>
+              <ol class="steps"><li id="step-edit" class="current">填写工单</li><li id="step-preview">核对预览</li><li id="step-run">批量烧录</li></ol>
+              <dl class="preview" id="production-preview"><dt>当前工单</dt><dd>填写参数后预览</dd></dl>
+              <details id="preview-list" hidden><summary id="preview-list-title">SN 明细</summary><pre id="preview-list-text"></pre></details>
+              <div class="stack-actions">
+                <button type="button" id="preview-production">预览并核对工单</button>
+                <button type="button" id="save-preferences">保存常用工单</button>
+                <button type="submit" class="primary" id="start-production" disabled>开始批量烧录</button>
+                <button type="button" id="single-production" disabled>烧录单台新板</button>
+                <button type="button" id="resume-production" class="primary" hidden>继续上次工单</button>
+                <button type="button" id="abandon-production" hidden>结束上次工单</button>
+                <button type="button" class="danger" id="stop-production" hidden>暂停工单</button>
+              </div>
+              <p id="production-guidance" class="muted">每次只连接一块待生产的面板。</p>
+            </article>
+            <article class="card worker" id="worker-card">
+              <div class="card-top"><h2>当前任务</h2><span class="chip" id="worker-state">就绪</span></div>
+              <progress id="worker-progress" aria-label="任务进度" hidden></progress>
+              <p id="worker-message" class="muted" role="status" aria-live="polite">暂无运行中的工单。</p>
+              <dl id="worker-detail" class="preview"></dl>
+              <details id="worker-log" hidden><summary>设备处理结果</summary><pre id="worker-log-text"></pre></details>
+            </article>
+          </aside>
+        </form>
+      </section>
+      <section data-view="fault" hidden>
+        <div class="page-grid">
+          <form id="fault-create" class="card">
+            <h2>故障登记</h2>
+            <input type="hidden" name="test_id">
+            <p class="muted" id="fault-link"></p>
+            <div class="field-grid"><label>设备 SN<input name="sn" maxlength="16" required></label><label>操作员<input name="operator"></label><label class="full">故障现象<textarea name="symptom" rows="3" required></textarea></label></div>
+            <button class="primary" type="submit">新建故障单</button>
+          </form>
+          <article class="card">
+            <div class="card-top"><h2>故障单</h2><form id="fault-search" class="button-row"><input name="sn" placeholder="输入 SN 筛选" aria-label="筛选故障 SN"><button type="submit">查询</button></form></div>
+            <div class="table-wrap"><table><thead><tr><th>设备 SN</th><th>状态</th><th>故障现象</th><th>操作</th></tr></thead><tbody id="fault-table"></tbody></table></div>
+          </article>
+          <form id="fault-update" class="card" hidden>
+            <h2>故障处理</h2><p class="muted" id="fault-selected"></p><input type="hidden" name="fault_id">
+            <div class="field-grid"><label>处理状态<select name="status"><option value="OPEN">待处理</option><option value="IN_REPAIR">返修中</option><option value="CLOSED">已结案</option></select></label><label>操作员<input name="operator"></label><label class="full">处理说明 / 更换元件<textarea name="note" rows="3" required></textarea></label></div>
+            <button class="primary" type="submit">保存处理记录</button>
+          </form>
+        </div>
+      </section>
+      <section data-view="change" hidden>
+        <div class="page-grid">
+          <form class="card" id="metadata-form">
+            <details class="section-disclosure" open>
+            <summary><span><strong>设备档案修订</strong><small>实物版本、适用逆变器、批次和备注</small></span></summary>
+            <div class="field-grid inline-actions"><label>设备 SN<input name="sn" maxlength="16" required></label><div class="button-row end"><button type="button" id="load-metadata">读取档案</button></div></div>
+            <fieldset id="metadata-fields" disabled>
+              <div class="field-grid three">
+                <label>面板硬件版本<input name="hw_controller"></label><label>整机硬件版本<input name="hw_system"></label><label>逆变器板硬件版本<input name="hw_dsp"></label>
+                <label>通讯板硬件版本<input name="hw_comm" maxlength="15"></label><label>逆变器软件版本<input name="inverter_version"></label><label>生产批次<input name="batch"></label>
+                <label>设备型号<select name="device_model" data-device-models></select></label>
+                <label class="full">适用逆变器型号<input name="inverter_model" maxlength="120" placeholder="填写实际使用的逆变器型号"></label>
+                <label>工单号<input name="work_order"></label><label>工位编号<input name="station_id"></label><label>操作员<input name="operator"></label>
+                <label class="full">备注<textarea name="remarks" rows="2"></textarea></label>
+              </div>
+              <button type="submit" class="primary">保存档案修改</button>
+            </fieldset>
+            </details>
+          </form>
+          <form class="card" id="runtime-form">
+            <details class="section-disclosure" id="runtime-disclosure" open>
+            <summary><span><strong>面板运行参数</strong><small>识别设备后写入显示、通信和网络配置</small></span></summary>
+            <p class="muted" id="runtime-guidance">识别面板后填写要更改的参数，留空的字段保留原设置。</p>
+            <div class="field-grid three">
+              <label>LED 亮度（%）<input type="number" name="led_brightness" min="0" max="100"></label><label>屏幕亮度（%）<input type="number" name="display_brightness" min="10" max="100"></label><label>机型<select name="profile" data-models data-optional></select></label>
+              <div>
+                <label>自动息屏<select name="display_timeout" data-timeouts aria-describedby="runtime-timeout-note"></select></label>
+                <p class="muted" id="runtime-timeout-note" hidden></p>
+                <button type="button" id="open-timeout-upgrade" hidden>前往固件维护</button>
+              </div>
+              <label>Modbus 地址<input type="number" name="address" min="1" max="247"></label><label>波特率<select name="baud" data-bauds data-optional></select></label><label>校验方式<select name="parity" data-parity data-optional></select></label>
+              <label>接线方式<select name="wiring" data-wiring data-optional></select></label><label>操作员<input name="operator"></label>
+            </div>
+            <details class="sub-disclosure">
+            <summary>网络与服务地址</summary><p class="muted">留空保留当前设置。MQTT 主机填写 DNS 名称或 IPv4 地址。</p>
+            <div class="field-grid">
+              <label>MQTT 主机<input name="mqtt_host"></label><label>MQTT TLS 端口<input type="number" name="mqtt_port" min="0" max="65535"></label>
+              <label>天气预报服务<input type="url" name="weather_forecast_url"></label><label>城市查询服务<input type="url" name="weather_city_url"></label>
+              <label>定位查询服务<input type="url" name="weather_location_url"></label><label>OTA 下载源<input type="url" name="ota_origin" placeholder="例如 https://101.43.90.25"></label>
+            </div>
+            </details>
+            <button type="submit" class="primary">写入并复核</button>
+            </details>
+          </form>
+          <form class="card" id="sn-correction-form">
+            <details class="section-disclosure">
+            <summary><span><strong>更正设备 SN</strong><small>只对未绑定云端且没有配对记录的面板开放</small></span></summary>
+            <p class="muted">先识别设备。仅支持未绑定云端且没有配对记录的 USB 面板；修改会重启面板并同步工位档案。</p>
+            <div class="field-grid inline-actions">
+              <label>当前 SN<input name="current_sn" readonly></label>
+              <label>新 SN<input name="target_sn" maxlength="16" placeholder="15 位主体或完整 16 位 SN"></label>
+              <button type="submit" class="danger">更正 SN 并读回</button>
+            </div>
+            </details>
+          </form>
+          <form class="card" id="maintenance-form">
+            <details class="section-disclosure">
+            <summary><span><strong>固件维护</strong><small>更新并校验单台现有面板</small></span></summary>
+            <p class="muted">识别当前面板后选择固件。更新完成后会重启并读回身份。</p>
+            <div class="field-grid">
+              <label>固件<select name="firmware" id="maintenance-firmware"></select></label>
+              <label>烧录速率<select name="flash_baud" data-flash-bauds></select></label>
+              <label class="check"><input type="checkbox" name="first_install">首次装机 / 分区迁移</label>
+            </div>
+            <button type="submit" class="primary">更新并校验固件</button>
+            </details>
+          </form>
+          <div id="maintenance-worker"></div>
+        </div>
+      </section>
+      <section data-view="archive" hidden>
+        <div class="page-grid archive-layout">
+          <article class="card">
+            <h2>设备查询</h2>
+            <form class="button-row search-row" id="archive-search"><input name="query" placeholder="搜索 SN、MAC、机型、批次或备注" aria-label="查询设备"><button type="submit" class="primary">搜索</button><button type="button" id="search-current">使用当前设备 SN</button><label class="check"><input type="checkbox" id="archive-trash">查看回收站</label></form>
+            <p id="archive-count" class="muted" aria-live="polite"></p>
+            <div class="table-wrap"><table><thead><tr><th>SN</th><th>MAC</th><th>设备型号</th><th>通讯配置</th><th>适用逆变器型号</th><th>备注</th><th>状态</th><th>操作</th></tr></thead><tbody id="archive-table"></tbody></table></div>
+          </article>
+          <article class="card" id="archive-detail" hidden>
+            <div class="card-top"><h2 id="archive-detail-title">设备资料</h2><div class="button-row"><button type="button" id="archive-fault">登记故障</button><button type="button" id="archive-change">修改档案</button><button type="button" id="archive-visibility">移到回收站</button></div></div>
+            <dl class="details-grid" id="archive-details"></dl>
+            <h3>操作记录</h3><div id="archive-timeline" class="timeline"></div>
+          </article>
+        </div>
+      </section>
+      <section data-view="catalog" hidden>
+        <form id="catalog-unlock" class="card" hidden>
+          <h2>工程资料访问</h2>
+          <div class="field-grid inline-actions"><label>资料管理口令<input name="password" type="password" autocomplete="current-password" required></label><div class="button-row end"><button type="submit" class="primary">打开资料</button></div></div>
+        </form>
+        <div id="catalog-workspace" class="page-grid" hidden>
+          <div class="button-row"><button id="catalog-refresh" type="button">刷新资料与同步状态</button></div>
+          <form id="catalog-board" class="card">
+            <h2>板卡</h2>
+            <div class="field-grid"><label>选择板卡<select id="catalog-board-choice"></select></label><label>板卡型号<input name="model" required maxlength="120"></label></div>
+            <label>板卡备注<textarea name="notes" rows="3" maxlength="10000"></textarea></label>
+            <div class="button-row"><button type="submit" class="primary">保存板卡</button></div>
+          </form>
+          <form id="catalog-version" class="card" hidden>
+            <h2>板卡版本</h2>
+            <div class="field-grid"><label>选择版本<select id="catalog-version-choice"></select></label><label>版本号<input name="version" required maxlength="80"></label></div>
+            <label>版本备注<textarea name="notes" rows="3" maxlength="10000"></textarea></label>
+            <div class="button-row"><button type="submit" class="primary">保存版本</button></div>
+          </form>
+          <article id="catalog-board-files" class="card" hidden></article>
+          <form id="catalog-orders" class="card" hidden>
+            <h2>元器件下单记录</h2>
+            <div class="table-wrap"><table><thead><tr><th>元器件料号</th><th>供应商</th><th>订单号</th><th>数量</th><th>备注</th><th>操作</th></tr></thead><tbody id="catalog-orders-list"></tbody></table></div>
+            <div class="field-grid">
+              <label>元器件料号<input name="part" maxlength="150" required></label>
+              <label>供应商<input name="supplier" maxlength="150" required></label>
+              <label>订单号<input name="reference" maxlength="150" required></label>
+              <label>数量<input name="quantity" type="number" min="1" max="1000000000" required></label>
+              <label class="full">下单备注<textarea name="notes" rows="2" maxlength="2000"></textarea></label>
+            </div>
+            <div class="button-row"><button type="submit" class="primary">保存下单记录</button><button type="reset">清空表单</button></div>
+          </form>
+          <form id="catalog-product" class="card">
+            <h2>整机型号</h2>
+            <div class="field-grid">
+              <label>选择整机<select id="catalog-product-choice"></select></label>
+              <label>产品类型<select name="kind"><option value="inverter">逆变器</option><option value="battery">电池包</option></select></label>
+              <label>型号代码<input name="code" required maxlength="50" pattern="[A-Za-z0-9][A-Za-z0-9._\-]*"></label>
+              <label>显示名称<input name="name" required maxlength="100"></label>
+              <label class="full">供应商<textarea name="supplier" rows="2" maxlength="2000"></textarea></label>
+              <label class="full">整机备注<textarea name="notes" rows="3" maxlength="10000"></textarea></label>
+            </div>
+            <fieldset><legend>板卡版本和数量</legend><div id="catalog-parts" class="catalog-parts"></div></fieldset>
+            <div class="button-row"><button type="submit" class="primary">保存并同步整机</button><span id="catalog-sync-status" class="muted" role="status"></span></div>
+          </form>
+          <article id="catalog-product-files" class="card" hidden></article>
+        </div>
+      </section>
+      <section data-view="data" hidden>
+        <div class="page-grid data-layout">
+          <article class="card">
+            <div class="card-top"><div><h2>工位数据库</h2><p id="database-path" class="mono">正在读取路径</p></div></div>
+            <div class="button-row"><button type="button" class="primary" id="backup-database">备份 SQLite</button><button type="button" id="export-csv">导出硬件档案 CSV</button></div>
+          </article>
+          <form id="station-directory-form" class="card">
+            <h2>工位目录</h2>
+            <div class="field-grid inline-actions"><label>本机数据目录<input name="path" required></label><div class="button-row end"><button type="submit">更改目录</button></div></div>
+          </form>
+          <article class="card">
+            <h2>生产表单配置</h2><p class="muted">在同事或其他工位之间传递表单配置。管理员密码单独输入。</p>
+            <div class="button-row"><button type="button" id="export-config">导出配置 JSON</button><label class="file-button">导入配置 JSON<input type="file" id="import-config" accept=".json"></label></div>
+          </article>
+          <form id="import-data" class="card">
+            <h2>导入现有档案</h2><p class="muted">选择 SQLite 备份或硬件档案 CSV，先预览新增记录和冲突。</p>
+            <div class="field-grid"><label>档案文件<input type="file" id="import-file" accept=".db,.sqlite,.sqlite3,.csv" required></label></div>
+            <div class="button-row"><button type="button" id="preview-import">预览导入</button><button type="submit" class="primary" id="commit-import" disabled>合并到当前工位</button></div>
+            <pre class="monospace-output" id="import-result" hidden></pre>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

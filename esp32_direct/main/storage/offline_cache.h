@@ -13,6 +13,8 @@ typedef struct {
 } OfflineCacheItem;
 
 void offline_cache_init(void);
+/* False for missing partitions, any read error, or any non-erased byte. */
+bool offline_cache_partition_blank(void);
 /* OTA 静默窗口: true 期间暂停周期补传 */
 void offline_cache_set_quiet(bool quiet);
 
@@ -39,4 +41,9 @@ size_t offline_cache_total_bytes(void);
 void offline_cache_clear(void);
 bool offline_cache_reserve_space(size_t bytes);
 
+#ifdef PANEL_SLOT_REUSE
+#include "esp_partition.h"
+const esp_partition_t *offline_slot_claim(bool esp);
+void offline_slot_release(void);
+#endif
 #endif // OFFLINE_CACHE_H

@@ -10,7 +10,7 @@ typedef struct {int gpio_num,clk_src;uint32_t resolution_hz;size_t mem_block_sym
 typedef struct {} rmt_copy_encoder_config_t;
 typedef struct {int loop_count;struct {unsigned eot_level;} flags;} rmt_transmit_config_t;
 enum {ESP_OK,ESP_ERR_TIMEOUT,ESP_FAIL,RMT_CLK_SRC_DEFAULT};
-#define CONFIG_PANEL_LED_BRIGHTNESS 24
+#define CONFIG_PANEL_LED_BRIGHTNESS 128
 void mock_log(const char *,const char *,...);
 #define ESP_LOGW mock_log
 #define ESP_LOGI mock_log

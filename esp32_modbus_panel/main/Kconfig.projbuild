@@ -1,5 +1,21 @@
 rsource "../../esp32_direct/main/Kconfig.projbuild"
 menu "Modbus inverter panel"
+    config PANEL_ENDPOINT_MIGRATION
+        bool "Signed remote MQTT endpoint migration"
+        default n
+        help
+            Enables a signed, staged MQTT endpoint change and HTTPS recovery
+            polling. Applies only to the full Modbus panel firmware.
+    config PANEL_ENDPOINT_CONFIG_PUBLIC_KEY
+        string "Endpoint configuration Ed25519 public key (64 lowercase hex characters)"
+        depends on PANEL_ENDPOINT_MIGRATION
+        default ""
+    config PANEL_ENDPOINT_CONFIG_ORIGIN
+        string "Endpoint configuration HTTPS origin"
+        depends on PANEL_ENDPOINT_MIGRATION
+        default ""
+        help
+            Use a stable HTTPS origin with no path or trailing slash.
     config PANEL_LED_GPIO
         int "WS2812 status LED data GPIO (-1 disables the chain)"
         range -1 21
@@ -7,14 +23,15 @@ menu "Modbus inverter panel"
     config PANEL_LED_BRIGHTNESS
         int "WS2812 status LED brightness (0=off, 255=maximum)"
         range 0 255
-        default 24
+        default 128
     config PANEL_BUZZ_FREQUENCY_HZ
         int "Passive buzzer rated frequency (Hz)"
         range 1000 8000
         default 2048
         help
-            Sets the frequency of the 70ms test pulse. The 2048 Hz profile
-            also retunes the normal sound effects around that frequency.
+            Sets the 70 ms test pulse. At 2700 Hz the 0905 tone set is
+            also used for the volume preview, keys and notifications.
+            Other boards retain the original sound effects.
     config PANEL_SLAVE_ADDRESS
         int "Initial Modbus slave address"
         range 1 247
@@ -46,9 +63,6 @@ menu "Modbus inverter panel"
             Open-Meteo-compatible forecast endpoint, with no query string.
             The public default is for evaluation. Use a licensed or
             self-hosted endpoint for commercial operation.
-    config PANEL_CITY_SEARCH_URL
-        string "Direct HTTPS city search endpoint"
-        default "https://geocoding-api.open-meteo.com/v1/search"
     config PANEL_LCD_SPI_MODE
         int "LCD SPI mode (CS grounded: reset-first mode 3)"
         range 0 3

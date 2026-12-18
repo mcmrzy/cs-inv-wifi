@@ -8,6 +8,9 @@ source=(root/'main/panel_bus.c').read_text(encoding='utf-8')
 owner=source[source.rindex('typedef struct {',0,source.index('} background_block_t;')):source.index('esp_err_t panel_bus_start(')]
 harness=r'''
 #include "panel_control.h"
+#include "panel_deep_scan.h"
+#define poll_parallel(now) false
+#include "panel_build_options.h"
 #include "panel_catalog.h"
 #include <assert.h>
 #include <setjmp.h>
@@ -25,8 +28,6 @@ static atomic_bool s_quiet,s_diag_request;
 static unsigned s_active_sequence,s_commands,s_timeout;
 static panel_command_type_t s_active_type;
 static uint8_t s_target;
-static bool s_recent_3ku_nak;
-static uint32_t s_last_3ku_nak_ms;
 static uint32_t clock_ms=100,max_core_gap,max_alarm_gap,write_ms;
 static unsigned writes,completions,core_reads,alarm_reads,marker_reads,current_reads;
 static jmp_buf done;
@@ -34,6 +35,7 @@ static uint32_t uptime(void *context){(void)context;return clock_ms;}
 static void sleep_ms(void *context,uint32_t ms){(void)context;clock_ms+=ms;}
 static void vTaskDelay(unsigned ms){clock_ms+=ms;if(clock_ms>=(TEST_MODE==3?9000U:6200U))longjmp(done,1);}
 static void log_link_health(void){}
+static void poll_uart_events(void){}
 static void publish(void *context,const panel_snapshot_t *s){(void)context;(void)s;}
 static bool service_settings_query(const panel_control_io_t *io){(void)io;return false;}
 static void complete(void){
@@ -59,7 +61,7 @@ static panel_io_result_t read_regs(void *context,uint16_t start,uint16_t count,u
  if(start==0x2a1 && count==1 && panel_control_active(&s_control)){
   current_reads++;
   if(TEST_MODE==0){*exception=2;return PANEL_IO_EXCEPTION;}
-  if(TEST_MODE==1){clock_ms+=350U;return PANEL_IO_ERROR;}
+  if(TEST_MODE==1){clock_ms+=350U;return PANEL_IO_TIMEOUT;}
  }
  if(start==0x4101 || start==0x4123){
   marker_reads++;
@@ -101,7 +103,7 @@ static panel_io_result_t poll_block(uint16_t start,uint16_t count){
 }
 OWNER
 int main(void){
- s_live.now_ms=clock_ms;s_live.config=(panel_config_t){1,9600,0,PANEL_PROFILE_6KU};
+ s_live.now_ms=clock_ms;s_live.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_6KU};
  const uint16_t warm[]={0x50,0x80,0x96,0x150,0x330};
  for(unsigned i=0;i<sizeof(warm)/sizeof(warm[0]);i++)panel_store(&s_live,warm[i],0,clock_ms);
  panel_store(&s_live,0x42,5,clock_ms);panel_store(&s_live,0x50,2300,clock_ms);panel_store(&s_live,0x46,0,clock_ms);
@@ -109,7 +111,7 @@ int main(void){
  if(!setjmp(done))bus_task(NULL);
  assert(writes==1 && completions==1 && !panel_control_active(&s_control));
  assert(core_reads>=3 && alarm_reads>=5);
- assert(current_reads==(TEST_MODE==3?0:1) && marker_reads==(TEST_MODE<2?1:0));
+ assert(current_reads==(TEST_MODE==3?0:TEST_MODE==1?2:1) && marker_reads==(TEST_MODE==0?1:0));
  assert(max_core_gap<2000 && max_alarm_gap<2000);
  printf("PASS actual UART owner: mode=%s at 9600 8N1, core_gap=%u ms alarm_gap=%u ms, marker_reads=%u, one write/terminal receipt\n",TEST_MODE==3?"power off by voltage after missing ACK":TEST_MODE==1?"marker timeout 350ms":TEST_MODE==2?"actual mismatch":"marker pending",max_core_gap,max_alarm_gap,marker_reads);
 }

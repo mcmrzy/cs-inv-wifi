@@ -9,4 +9,4 @@ def function(signature):
     return source[start:cursor]
 (root/'tmp/wifi_reconnect_under_test.inc').write_text('\n'.join(function(name) for name in (
     'static bool wifi_connect_if_needed(', 'static void wifi_remember_channel(',
-    'static void wifi_event_handler(', 'bool wifi_sta_connect(', 'void wifi_sta_force_disconnect(')),encoding='utf-8')
+    'static void wifi_event_handler(', 'bool wifi_sta_connect(', 'void wifi_sta_poll_recovery(', 'void wifi_sta_force_disconnect(')),encoding='utf-8')

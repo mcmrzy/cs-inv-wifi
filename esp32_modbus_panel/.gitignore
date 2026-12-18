@@ -7,5 +7,11 @@
 /sdkconfig.full.old
 /build_full/
 /build_bms_diag/
+/build_bms_gateway/
+/build_bms_gateway_release/
+/build_bms_vsim/
+/build_flow_trial/
+/build_remote_0619/
+/build_endpoint_bench/
 /sdkconfig.bms_diag
 /sdkconfig.bms_diag.old

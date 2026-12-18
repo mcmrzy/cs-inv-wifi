@@ -8,6 +8,8 @@ panel_sound_effect_t panel_sound_alarm_update(panel_sound_alarm_state_t *state,
     bool new_warning = false;
     const bool inverter_valid = inverter && inverter->reachable && !inverter->paused;
     if (inverter_valid) {
+        new_warning |= (inverter->grid_alerts & ~state->grid_alerts) != 0;
+        state->grid_alerts = inverter->grid_alerts;
         for (unsigned i = 0; i < 4; i++) {
             if (!(inverter->fresh & (1U << i))) continue;
             state->inverter_seen = true;
@@ -38,7 +40,7 @@ panel_sound_effect_t panel_sound_alarm_update(panel_sound_alarm_state_t *state,
     const bool inverter_confirmed = !state->inverter_seen ||
         (inverter_valid && inverter->fresh == 15);
     if (state->recovery_armed && inverter_confirmed && (!state->bms_seen || bms_fresh) &&
-        !state->bms_protection && !state->bms_warning &&
+        !state->grid_alerts && !state->bms_protection && !state->bms_warning &&
         !state->inverter[0] && !state->inverter[1] && !state->inverter[2] && !state->inverter[3]) {
         state->recovery_armed = false;
         return PANEL_SOUND_RECOVERY;

@@ -4,9 +4,9 @@ Pass MiSans/ttf/MiSans-Medium.ttf from the official MiSans.zip download.
 """
 import argparse
 import hashlib
-import heapq
 import re
 from collections import Counter
+from itertools import accumulate
 from pathlib import Path
 
 from fontTools.ttLib import TTFont
@@ -18,14 +18,17 @@ parser.add_argument('font', type=Path, help='Official MiSans-Medium.ttf')
 args = parser.parse_args()
 paths=[p for p in (root/'main').glob('*.c') if p.name!='panel_fonts.c']
 paths+=list((root/'main').glob('panel_locale*.inc'))
-paths+=[root/'full'/name for name in ['direct_ui.c','direct_ui_scene.c','direct_ui_locale.c','full_panel_runtime.inc','panel_lvgl.c','panel_wifi_ui.inc','panel_firmware_ui.inc','panel_weather_ui.inc','panel_weather_art.inc']]
+paths+=[root/'full'/name for name in ['direct_ui.c','full_ui_bridge.h','direct_ui_scene.c','direct_ui_locale.c','full_panel_runtime.inc','panel_lvgl.c','panel_wifi_ui.inc','panel_firmware_ui.inc','panel_weather_ui.inc','panel_weather_art.inc']]
 paths+=[root.parent/'esp32_direct/main/direct/direct_onboarding_scene.c']
-paths+=[root/'full'/'panel_product_ui.inc']
+paths+=[root/'full'/'panel_product_ui.inc',root/'full'/'panel_diagnostics.inc',
+        root/'full'/'panel_flow_home.inc',root/'full'/'panel_flow_layout.inc']
 literals=[]
 for path in paths:
     source=path.read_text(encoding='utf-8')
     literals+=re.findall(r'"(?:[^"\\]|\\.)*"',source)
 needed=set(range(32,127))|{ord(c) for c in ''.join(literals) if ord(c)>=128}
+# Retain the original glyph repertoire for historical labels.
+needed.update(map(ord, '原直'))
 font_sha256 = hashlib.sha256(args.font.read_bytes()).hexdigest()
 with TTFont(args.font) as source:
     cmap = source.getBestCmap()
@@ -40,24 +43,10 @@ lines=['/* Generated board glyphs from MiSans Medium.',
        ' * https://hyperos.mi.com/font/download',
        f' * Source font SHA256: {font_sha256} */',
        '#include "direct_gfx_assets.h"','#include <string.h>',
-       'typedef struct {uint16_t cp;uint8_t width,height,stride,advance;uint16_t offset;} entry_t;',
-       '_Static_assert(sizeof(entry_t)==8,"packed flash metrics");']
+       'typedef struct {uint16_t cp,offset;uint8_t width,advance;} entry_t;',
+       '_Static_assert(sizeof(entry_t)==6,"packed flash metrics");']
 raw_glyphs={}
-encoded_glyphs={}
-def encoded(name,raw):
-    raw=bytes(raw);raw_glyphs[name]=raw
-    out=bytearray();i=0
-    while i<len(raw):
-        n=1
-        while i+n<len(raw) and n<128 and raw[i+n]==raw[i]:n+=1
-        if n>=3:out.extend((127+n,raw[i]));i+=n
-        else:
-            start=i;i+=1
-            while i<len(raw) and i-start<128:
-                if i+2<len(raw) and raw[i]==raw[i+1]==raw[i+2]:break
-                i+=1
-            out.append(i-start-1);out.extend(raw[start:i])
-    encoded_glyphs[name]=bytes(out)
+strides={}
 
 
 def rasterize(face, size, height, baseline, codepoints):
@@ -88,7 +77,8 @@ def rasterize(face, size, height, baseline, codepoints):
                            for i in range(0, len(alpha), 2))
         assert stride * glyph_height == len(bitmap) <= (256 if size == 16 else 512)
         name = f'{face}_{cp:x}'
-        encoded(name, bitmap)
+        raw_glyphs[name] = bitmap
+        strides[name] = stride
         metrics[cp] = (width, glyph_height, stride, advance, name, 4)
     return metrics
 
@@ -96,7 +86,8 @@ def rasterize(face, size, height, baseline, codepoints):
 def write_table(name, glyphs):
     lines.append(f'static const entry_t {name}[]={{')
     for cp, fields in glyphs.items():
-        lines.append(f'{{0x{cp:x},' + ','.join(map(str, fields)) + '},')
+        width, _, _, advance, key, _ = fields
+        lines.append(f'{{0x{cp:x},{key},{width},{advance}}},')
     lines.append('};')
 
 
@@ -126,79 +117,116 @@ for size, face in [(12, small), (24, large), (32, headline)]:
         face_digest.update(size.to_bytes(4, 'little'))
         update_digest(face_digest, cp, face.get(cp, body[cp]))
 lines.append(f'/* Face bitmap SHA256: {face_digest.hexdigest()} */')
-counts=Counter(b for data in encoded_glyphs.values() for b in data)
-
-def prefix_codes(frequencies):
-    """Canonical codes for common RLE bytes and an escape for other bytes."""
-    for limit in (64, 48, 32, 16):
-        common=sorted(frequencies,key=lambda b:(-frequencies[b],b))[:limit]
-        heap=[(frequencies[b],(b,)) for b in common]
-        heap.append((sum(frequencies.values())-sum(frequencies[b] for b in common),(256,)))
-        heapq.heapify(heap)
-        lengths=Counter()
-        while len(heap)>1:
-            left,left_symbols=heapq.heappop(heap)
-            right,right_symbols=heapq.heappop(heap)
-            merged=left_symbols+right_symbols
-            lengths.update(merged)
-            heapq.heappush(heap,(left+right,merged))
-        if max(lengths.values())<=8:
-            break
-    assert max(lengths.values())<=8
-    codes={}
-    prefix=previous_length=0
-    for symbol,length in sorted(lengths.items(),key=lambda entry:(entry[1],entry[0])):
-        prefix<<=length-previous_length
-        codes[symbol]=(prefix,length)
-        prefix+=1
-        previous_length=length
-    return codes
+# A byte-normalized range asymmetric numeral system (rANS). Each glyph
+# starts a new stream, so there is no dictionary to allocate or seek through.
+# Four alpha classes for the left, upper left and upper pixels give 64 CDFs.
+def alpha_class(value):
+    return int(value != 0) + int(value >= 8) + int(value == 15)
 
 
-def pack_prefix(data,codes):
-    result=bytearray()
-    bits=count=0
-    for b in data:
-        prefix,length=codes.get(b,codes[256])
-        if b not in codes:
-            prefix=(prefix<<8)|b
-            length+=8
-        bits=(bits<<length)|prefix
-        count+=length
-        while count>=8:
-            count-=8
-            result.append(bits>>count)
-            bits&=(1<<count)-1
-    if count:
-        result.append(bits<<(8-count))
-    return result
+def symbols(raw, stride):
+    pixels = [v for byte in raw for v in (byte >> 4, byte & 15)]
+    width = stride * 2
+    for i, value in enumerate(pixels):
+        left = pixels[i - 1] if i % width else 0
+        above = pixels[i - width] if i >= width else 0
+        corner = pixels[i - width - 1] if i >= width and i % width else 0
+        context = 16 * alpha_class(left) + 4 * alpha_class(corner) + alpha_class(above)
+        yield context, value
 
 
-codes=prefix_codes(counts)
-prefix_table=[0]*256
-for symbol,(prefix,length) in codes.items():
-    repeat=1<<(8-length)
-    entry=(length<<8)|(0x1000 if symbol==256 else symbol)
-    prefix_table[prefix*repeat:(prefix+1)*repeat]=[entry]*repeat
-assert all(prefix_table)
-lines.append('static const uint16_t font_prefix[256]={'+','.join(map(str,prefix_table))+'};')
-blobs={face:bytearray() for face in ('body','small','large24','headline')}
-offsets={}
-for name,data in encoded_glyphs.items():
-    packed=pack_prefix(data,codes)
-    raw=raw_glyphs[name];pixels=[n for b in raw for n in [b>>4,b&15]];runs=[];i=0
-    while i<len(pixels):
-        n=1
-        while i+n<len(pixels) and n<16 and pixels[i+n]==pixels[i]:n+=1
-        runs.append(((n-1)<<4)|pixels[i]);i+=n
-    mode,payload=min(enumerate([data,packed,bytes(runs),raw]),key=lambda item:len(item[1]))
-    blob=blobs[name.split('_',1)[0]]
-    offsets[name]=len(blob)
-    blob.extend([mode,*payload])
-lines=[re.sub(r',((?:body|small|large24|headline)_[0-9a-f]+),4(?=\})',
-              lambda m:','+str(offsets[m[1]]),line) for line in lines]
+def cumulative(counts):
+    # Use integer largest remainders so builds are independent of host math.
+    # Keep the last interval non-empty to fit every lower bound in uint8_t.
+    freq = [int(counts[i] > 0 or i == 15) for i in range(16)]
+    slots = 256 - sum(freq)
+    total = sum(counts.values())
+    if not total:
+        return list(range(16)) + [256]
+    quotients = [divmod(slots * counts[i], total) for i in range(16)]
+    freq = [n + q for n, (q, _) in zip(freq, quotients)]
+    order = sorted(range(16), key=lambda i: -quotients[i][1])
+    for i in order[:256-sum(freq)]:
+        freq[i] += 1
+    return list(accumulate(freq, initial=0))
+
+
+def verify_stream(encoded, stream, tables):
+    # Prove that decoding consumes precisely this glyph, including when
+    # a CDF has repeated boundaries for alpha levels absent in a context.
+    state = int.from_bytes(encoded[:2], 'little')
+    pos = 2
+    for context, value in stream:
+        cdf = tables[context]
+        slot = state & 255
+        assert cdf[value] <= slot < cdf[value+1]
+        state = (state >> 8) * (cdf[value+1] - cdf[value]) + slot - cdf[value]
+        if state < 256:
+            state = (state << 8) | encoded[pos]
+            pos += 1
+    assert state == 256 and pos == len(encoded)
+
+
+def pack(stream, tables):
+    state = 256
+    payload = bytearray()
+    for context, value in reversed(stream):
+        cdf = tables[context]
+        start = cdf[value]
+        freq = cdf[value + 1] - start
+        assert freq > 0
+        if state >= freq * 256:
+            payload.append(state & 255)
+            state >>= 8
+        q, r = divmod(state, freq)
+        state = q * 256 + start + r
+        assert 256 <= state < 65536
+    return state.to_bytes(2, 'little') + payload[::-1]
+
+
+counts = [Counter() for _ in range(64)]
+streams = {}
+trim = {}
+for key, raw in raw_glyphs.items():
+    stride = strides[key]
+    rows = len(raw) // stride if stride else 0
+    first = last = 0
+    while first < min(15, rows) and not any(raw[first*stride:(first+1)*stride]):
+        first += 1
+    while last < min(15, rows-first) and not any(raw[(rows-last-1)*stride:(rows-last)*stride]):
+        last += 1
+    trim[key] = first * 16 + last
+    streams[key] = list(symbols(raw[first*stride:(rows-last)*stride], stride))
+for stream in streams.values():
+    for ctx, alpha in stream:
+        counts[ctx][alpha] += 1
+tables = [cumulative(row) for row in counts]
+lines.append('static const uint8_t font_cdf[64][16]={')
+for cdf in tables:
+    lines.append('{' + ','.join(map(str, cdf[:-1])) + '},')
+lines.append('};')
+lines.append('static const uint8_t font_hint[64][16]={')
+for cdf in tables:
+    hints = [max(i for i in range(16) if cdf[i] <= x) for x in range(0, 256, 16)]
+    for slot in range(cdf[1], cdf[15]):
+        alpha = hints[slot >> 4]
+        while cdf[alpha+1] <= slot:
+            alpha += 1
+        assert alpha < 15 and cdf[alpha] <= slot < cdf[alpha+1]
+    lines.append('{' + ','.join(map(str, hints)) + '},')
+lines.append('};')
+blobs = {face: bytearray() for face in ('body','small','large24','headline')}
+offsets = {}
+for name, stream in streams.items():
+    blob = blobs[name.split('_',1)[0]]
+    offsets[name] = len(blob)
+    blob.append(trim[name])
+    payload = pack(stream, tables)
+    verify_stream(payload, stream, tables)
+    blob.extend(payload)
+lines=[re.sub(r'((?:body|small|large24|headline)_[0-9a-f]+)(?=,)',
+              lambda m:str(offsets[m[1]]),line) for line in lines]
 for face,blob in blobs.items():
-    blob.append(0)  # The prefix decoder peeks one byte ahead.
     assert len(blob)<=65536
     lines.append('static const uint8_t '+face+'_blob[]={')
     lines.extend(','.join(map(str,blob[start:start+24]))+',' for start in range(0,len(blob),24))
@@ -206,51 +234,58 @@ for face,blob in blobs.items():
 lines+=['static const entry_t *lookup(const entry_t *t,unsigned n,uint32_t cp){unsigned l=0,r=n;while(l<r){unsigned m=l+(r-l)/2;if(t[m].cp<cp)l=m+1;else r=m;}return l<n&&t[l].cp==cp?&t[l]:0;}',
 '#define FIND(t,cp) lookup(t,sizeof(t)/sizeof(t[0]),cp)',
 'int direct_gfx_has_glyph(uint32_t cp){return FIND(body,cp)!=0;}',
-'''/* The LCD owner consumes one glyph at a time. Cache a losslessly decoded
- * bitmap instead of reserving a second full font or reducing glyph quality. */
+'''/* The height is constant per face, except the empty 32 px space. */
 const direct_gfx_glyph_t *panel_font_glyph_info(uint32_t cp,int size){
  const entry_t *g=0;const uint8_t *base=body_blob;
- if(size==32){g=FIND(headline32,cp);if(g)base=headline_blob;}
- if(size==12){g=FIND(small12,cp);if(g)base=small_blob;}
- if(size==22||size==24){g=FIND(large24,cp);if(g)base=large24_blob;}
+ unsigned height=20;
+ if(size==32){g=FIND(headline32,cp);if(g){base=headline_blob;height=g->width?32:0;}}
+ if(size==12){g=FIND(small12,cp);if(g){base=small_blob;height=12;}}
+ if(size==22||size==24){g=FIND(large24,cp);if(g){base=large24_blob;height=24;}}
  if(!g)g=FIND(body,cp);
  if(!g)g=FIND(body,63);
  static direct_gfx_glyph_t metrics;
- metrics=(direct_gfx_glyph_t){g->width,g->height,g->stride,g->advance,base+g->offset,4};
+ metrics=(direct_gfx_glyph_t){g->width,height,(g->width+1)/2,g->advance,base+g->offset,4};
  return &metrics;
 }
-static unsigned font_peek(const uint8_t *at,unsigned shift){
- return ((((unsigned)at[0]<<8)|at[1])>>(8-shift))&255U;
-}
-static uint8_t font_byte(const uint8_t **at,unsigned *shift){
- unsigned entry=font_prefix[font_peek(*at,*shift)];
- unsigned bits=*shift+((entry>>8)&15U);
- *at+=bits/8;*shift=bits%8;
- if(entry&0x1000U){
-  unsigned value=font_peek(*at,*shift);
-  (*at)++;
-  return (uint8_t)value;
- }
- return (uint8_t)entry;
-}
+
+/* Decode one 4-bit glyph into the LCD owner's existing scratch buffer.
+ * The first byte stores blank row counts above and below the ink. The
+ * upper row is already in pixels. No heap, division or look-ahead. */
 const direct_gfx_glyph_t *direct_gfx_glyph(uint32_t cp,int size){
  const direct_gfx_glyph_t *g=panel_font_glyph_info(cp,size);
- static direct_gfx_glyph_t decoded;static uint8_t pixels[512];
- unsigned length=g->stride*g->height,out=0,shift=0;const uint8_t *at=g->data;
- unsigned mode=*at++;
- if(mode==3)memcpy(pixels,at,length);
- else if(mode==2){
-  unsigned pixel=0;
-  while(pixel<length*2){unsigned token=*at++,count=(token>>4)+1U;
-   while(count-- && pixel<length*2){
-    if(pixel&1U)pixels[pixel/2]|=token&15U;
-    else pixels[pixel/2]=(uint8_t)(token<<4);
-    pixel++;
+ static direct_gfx_glyph_t decoded;
+ static uint8_t pixels[512];
+ static const uint8_t classes[16]={0,1,1,1,1,1,1,1,2,2,2,2,2,2,2,3};
+ const uint8_t *at=g->data;
+ unsigned first=*at>>4,stop=g->height-(*at++&15U);
+ memset(pixels,0,first*g->stride);
+ memset(pixels+stop*g->stride,0,(g->height-stop)*g->stride);
+ unsigned state=at[0]|((unsigned)at[1]<<8);
+ at+=2;
+ for(unsigned y=first;y<stop;y++){
+  uint8_t *row=pixels+y*g->stride;
+  unsigned left=0,corner=0;
+  for(unsigned x=0;x<g->stride;x++){
+   unsigned above=y?(row-g->stride)[x]:0, byte=0;
+   for(unsigned half=0;half<2;half++){
+    unsigned upper=classes[(above>>4)&15U];
+    unsigned context=16*left+4*corner+upper;
+    const uint8_t *cdf=font_cdf[context];
+    /* The two most common levels bypass the bounded interval search. */
+    unsigned slot=state&255U,alpha=0;
+    if(slot>=cdf[15])alpha=15;
+    else if(slot>=cdf[1]){
+     alpha=font_hint[context][slot>>4];
+     while(cdf[alpha+1]<=slot)alpha++;
+    }
+    unsigned start=cdf[alpha],end=alpha==15?256U:cdf[alpha+1];
+    state=(state>>8)*(end-start)+slot-start;
+    if(state<256)state=(state<<8)|*at++;
+    byte=(byte<<4)|alpha;
+    left=classes[alpha];corner=upper;above<<=4;
    }
+   row[x]=(uint8_t)byte;
   }
- }else while(out<length){unsigned header=mode?font_byte(&at,&shift):*at++,count=(header&127U)+1U;
-  if(header&128U){uint8_t value=mode?font_byte(&at,&shift):*at++;while(count-- && out<length)pixels[out++]=value;}
-  else while(count-- && out<length)pixels[out++]=mode?font_byte(&at,&shift):*at++;
  }
  decoded=*g;decoded.data=pixels;
  return &decoded;

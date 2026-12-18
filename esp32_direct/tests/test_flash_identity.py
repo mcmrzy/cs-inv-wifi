@@ -62,6 +62,23 @@ class Test(unittest.TestCase):
    self.assertIs(actual,loader)
    self.assertEqual(argv[argv.index('--after')+1],'no_reset_stub')
    self.assertEqual(argv[argv.index('--before')+1],'no_reset_no_sync')
+ def test_reports_actual_backup_bytes_and_flash_phases(self):
+  loader=Loader('SIMULATED',115200);updates=[]
+  def read_flash(offset,length,progress):
+   self.assertEqual((offset,length),(0,0x400000))
+   progress(0x200000,length)
+   progress(length,length)
+  loader.read_flash=read_flash
+  def main(argv,esp):
+   if 'read_flash' in argv:esp.read_flash(0,0x400000)
+  with patch.object(identity,'open_rom',return_value=loader):
+   with production.flash_session('SIMULATED',921600,tool_main=main,progress=updates.append) as command:
+    command('SIMULATED','read_flash','0','0x400000','backup.bin')
+    command('SIMULATED','write_flash','0x20000','app.bin')
+    command('SIMULATED','verify_flash','0x20000','app.bin')
+  self.assertEqual([p['stage'] for p in updates],['connecting','backup','backup','backup','write','verify'])
+  self.assertEqual([(p['bytes_done'],p['bytes_total']) for p in updates if p['stage']=='backup'],
+                   [(0,0x400000),(0x200000,0x400000),(0x400000,0x400000)])
  def run_production(self,partial=False,change_nvs=False,change_source=False,bad_profile=False):
   with tempfile.TemporaryDirectory(dir=ROOT/'tmp') as folder:
    root=Path(folder);release=root/'release';release.mkdir();calls=[]

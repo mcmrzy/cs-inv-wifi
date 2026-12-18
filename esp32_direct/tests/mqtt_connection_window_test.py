@@ -30,7 +30,12 @@ class MqttConnectionWindowTests(unittest.TestCase):
     def test_sdk_cannot_bypass_memory_admission(self):
         mqtt = (ROOT / "main/mqtt/mqtt_handler.c").read_text(encoding="utf-8")
         self.assertRegex(mqtt, r"\.network\.disable_auto_reconnect\s*=\s*true")
-        self.assertRegex(mqtt, r"\.network\.timeout_ms\s*=\s*10000")
+        self.assertRegex(
+            mqtt,
+            r"(?s)#ifdef PANEL_FULL_DIRECT\s+(?:/\*.*?\*/\s+)?"
+            r"\.network\.timeout_ms\s*=\s*20000,\s+#else\s+"
+            r"\.network\.timeout_ms\s*=\s*10000",
+        )
         self.assertRegex(mqtt, r"#define MQTT_TASK_STACK_SIZE\s+8192U")
         self.assertRegex(mqtt, r"\.task\.stack_size\s*=\s*MQTT_TASK_STACK_SIZE")
 

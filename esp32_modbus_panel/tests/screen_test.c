@@ -71,7 +71,7 @@ static void render(panel_ui_t ui,const char *name)
 }
 int main(void)
 {
-    s.now_ms=1000;s.config=(panel_config_t){1,9600,0,PANEL_PROFILE_UNKNOWN};
+    s.now_ms=1000;s.config=(panel_config_t){.address=1,.baud=9600,.parity=0,.profile_override=PANEL_PROFILE_UNKNOWN};
     value(0x42,3);value(0x43,8);value(0x44,8);value(0x50,2301);value(0x53,100);value(0xa0,1500);
     value(0x80,516);value(0x81,(uint16_t)-124);value(0x84,675);value(0x5b,456);
     value(0x38,0x10);value(0x39,0);value(0x46,0);value(0x47,0);value(0x48,0);value(0x49,0);

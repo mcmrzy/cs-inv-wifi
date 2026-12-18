@@ -62,6 +62,7 @@ static bool ble_ct_is_result_subscribed(void){return true;}
 static bool ble_ct_framing_enabled(void){return framed;}
 static void ble_ct_set_framing_enabled(bool v){framed=v;}
 static bool ble_prov_host_acquire(void){return host;}
+static bool ble_prov_link_authorized(uint16_t conn){(void)conn;return true;}
 static void ble_prov_host_release(void){}
 static uint16_t ble_att_mtu(uint16_t c){(void)c;return mtu;}
 static int ble_hs_mbuf_to_flat(struct os_mbuf *m,void *p,unsigned n,void *x){(void)x;memcpy(p,m->data,n);return 0;}
@@ -72,7 +73,20 @@ static int ble_gattc_notify_custom(uint16_t c,uint16_t h,struct os_mbuf *m){
  if(framed){int rc=ble_ct_frames_accept(&output,m->data,m->len,clock_ms,5000,512);assert(rc>=0);if(rc==1){memcpy(result,output.data,output.len);result[output.len]=0;}}
  else {memcpy(result,m->data,m->len);result[m->len]=0;}return 0;
 }
+static bool fail_queue_allocation;
+static unsigned queued_allocations;
+static void *queue_malloc(size_t size){
+ if(fail_queue_allocation)return NULL;
+ void *p=malloc(size);if(p)queued_allocations++;return p;
+}
+static void queue_free(void *p){
+ if(p){assert(queued_allocations);queued_allocations--;free(p);}
+}
+#define malloc queue_malloc
+#define free queue_free
 SOURCE
+#undef malloc
+#undef free
 static int write_param(const char *id,double v){writes++;if(synchronous)ble_ct_cmd_on_write_saved(ble_ct_cmd_write_token(),id,v,8);return executor_result;}
 static int read_param(const char *id,double *v){(void)id;*v=230;return BLE_CMD_OK;}
 static int submit(const void *p,size_t n){struct os_mbuf m={0};assert(n<=512);m.len=n;memcpy(m.data,p,n);struct ble_gatt_access_ctxt ctx={1,&m};return ble_ct_cmd_access_cb(7,1,&ctx,NULL);}
@@ -93,6 +107,19 @@ static void request(const char *id,const char *action,const char *params,bool us
  ble_ct_cmd_tick();
 }
 int main(void){
+ assert(sizeof(s_queue)<=128u && QUEUE_SIZE==4u);
+ static const char invalid_request[]="{}";
+ fail_queue_allocation=true;
+ assert(submit(invalid_request,2)==BLE_ATT_ERR_INSUFFICIENT_RES && !s_count);
+ fail_queue_allocation=false;
+ for(unsigned i=0;i<QUEUE_SIZE;i++)assert(submit(invalid_request,2)==0);
+ assert(s_count==QUEUE_SIZE && queued_allocations==QUEUE_SIZE);
+ assert(submit(invalid_request,2)==BLE_ATT_ERR_INSUFFICIENT_RES &&
+        queued_allocations==QUEUE_SIZE);
+ ble_ct_cmd_tick();
+ assert(s_count==QUEUE_SIZE-1 && queued_allocations==QUEUE_SIZE-1);
+ ble_ct_cmd_reset_connection();
+ assert(!s_count && !queued_allocations);
  /* Eight full-sized replay results still fit; payload identity must not keep
   * another 512-byte JSON copy per entry. */
  assert(sizeof(s_cache)<=5u*1024u && CACHE_SIZE==8u);
@@ -249,7 +276,7 @@ target.write_text(harness,encoding='utf-8')
 config=target.parent/'ble_sha256_host_config.h'
 config.write_text('#define MBEDTLS_SHA256_C\n#define MBEDTLS_PLATFORM_C\n',encoding='utf-8')
 exe=target.with_suffix('.exe')
-subprocess.run([str(GCC),'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-Wno-unused-parameter',
+subprocess.run([str(GCC),'-save-temps=obj','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-Wno-unused-parameter',
     '-I'+str(JSON),'-Icomponents/ble_ct','-I'+str(MBEDTLS/'include'),'-I'+str(target.parent),
     '-DMBEDTLS_CONFIG_FILE="ble_sha256_host_config.h"',str(target),'components/ble_ct/ble_ct_frames.c',str(JSON/'cJSON.c'),
     str(MBEDTLS/'library/sha256.c'),str(MBEDTLS/'library/platform_util.c'),str(MBEDTLS/'library/platform.c'),'-o',str(exe)],cwd=ROOT,check=True)

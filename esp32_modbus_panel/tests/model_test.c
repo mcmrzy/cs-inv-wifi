@@ -6,7 +6,14 @@
 int main(void)
 {
     static panel_snapshot_t s;
-    assert(sizeof(s)<=1920U);
+    assert(sizeof(s)<=1964U+4U*(sizeof(uint16_t)+sizeof(uint32_t))); /* Two grid and two BMS limits. */
+    assert(panel_store(&s,0x19b,500,10) && panel_store(&s,0x19c,0,11));
+    assert(panel_stamp(&s,0x19b)==10 && panel_stamp(&s,0x19c)==11);
+    assert(panel_store(&s,0x140,0,1) && panel_store(&s,0x410e,154,2) && panel_store(&s,0x410f,280,2));
+    assert(panel_store(&s,0x140,0,3) && panel_stamp(&s,0x410e)==2);
+    assert(panel_store(&s,0x140,1,4));
+    uint16_t limit;
+    assert(!panel_value(&s,0x410e,&limit) && !panel_value(&s,0x410f,&limit));
     uint16_t v = 999;
     assert(!panel_value(&s, 0x50, &v) && v == 999);
     assert(panel_store(&s,0x50,0,0));
@@ -35,7 +42,7 @@ int main(void)
     assert(!panel_result_find(&s,UINT32_MAX));
     assert(panel_result_find(&s,0)->state==PANEL_WRITE_REJECTED);
     s.context_generation=9;s.ota_valid=7;s.detected_profile=PANEL_PROFILE_6KU;
-    panel_config_t next={2,19200,1,PANEL_PROFILE_5KU};
+    panel_config_t next={.address=2,.baud=19200,.parity=1,.profile_override=PANEL_PROFILE_5KU};
     panel_device_context_reset(&s,&next);
     assert(s.context_generation==10 && s.config.address==2 && s.config.baud==19200);
     assert(!panel_online(&s) && !panel_value(&s,0x50,&v) && !s.ota_valid);

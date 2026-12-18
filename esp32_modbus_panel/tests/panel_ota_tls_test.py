@@ -6,7 +6,7 @@ import sys
 root=Path(__file__).resolve().parents[1]
 source=(root/'full/ota_service.c').read_text(encoding='utf-8')
 def function(name):
- m=re.search(r'^(?:static\s+)?(?:OtaResult|esp_http_client_handle_t)\s+'+name+r'\([^;]*?\)\s*\{',source,re.M)
+ m=re.search(r'^(?:static\s+)?(?:bool|OtaResult|esp_http_client_handle_t)\s+'+name+r'\([^;]*?\)\s*\{',source,re.M)
  assert m,name
  end=source.index('{',m.start())+1;depth=1
  while depth:depth+=(source[end]=='{')-(source[end]=='}');end+=1
@@ -34,10 +34,14 @@ typedef struct {
 } esp_http_client_config_t;
 static esp_http_client_config_t actual;
 static OtaManifest g_manifest;
+static OtaSnapshot g_snapshot;
 static void *g_lock=(void *)1,*g_remote_coordinator=(void *)2;
-static bool g_remote_cleanup_busy,g_remote_reboot_pending;
+static bool g_remote_cleanup_busy,g_remote_reboot_pending,g_active,g_admin_busy,lock_held;
 static unsigned authenticated,reserved,notified,opens,closed,response_index;
 static bool redirect_http,url_error;
+static bool custom_origin;
+#define OTA_CUSTOM_ORIGIN custom_origin
+#define OTA_ALLOWED_URL(url) (!custom_origin || !strncmp(url,"https://firmware.example/",25))
 static int statuses[]={302,200};
 static char current_url[256]="https://firmware.example/panel.bin";
 static const char *esp_err_to_name(int e){(void)e;return "mock";}
@@ -57,31 +61,65 @@ static OtaResult check_available(const OtaManifest *m){(void)m;return OTA_RESULT
 static OtaResult authenticate_manifest(const OtaManifest *m){(void)m;authenticated++;return OTA_RESULT_OK;}
 static OtaResult reserve_manifest(const OtaManifest *m){g_manifest=*m;reserved++;return OTA_RESULT_OK;}
 static void arm_ota_workspace_release(void){}
-static int xSemaphoreTake(void *m,unsigned timeout){assert(m==g_lock&&timeout==portMAX_DELAY);return 1;}
-static void xSemaphoreGive(void *m){assert(m==g_lock);}
+static int xSemaphoreTake(void *m,unsigned timeout){
+ assert(m==g_lock && (timeout==portMAX_DELAY || timeout==0));
+ if(lock_held){assert(timeout==0);return 0;}
+ lock_held=true;return pdTRUE;
+}
+static void xSemaphoreGive(void *m){assert(m==g_lock && lock_held);lock_held=false;}
 static void finish_failure(OtaResult r,const char *s){(void)r;(void)s;assert(false);}
 static void xTaskNotifyGive(void *t){assert(t==g_remote_coordinator);notified++;}
 FUNCTIONS
 int main(void){
+ OtaSnapshot panel={.state=OTA_STATE_ACCEPTED};
+ bool upgrading=false,admin=false;
+ lock_held=true;g_admin_busy=true;
+ assert(!ota_service_try_get_panel_status(&panel,&upgrading,&admin));
+ assert(lock_held && panel.state==OTA_STATE_ACCEPTED && !upgrading && !admin);
+ lock_held=false;
+ assert(ota_service_try_get_panel_status(&panel,&upgrading,&admin));
+ assert(panel.state==OTA_STATE_IDLE && !upgrading && admin && !lock_held);
+ g_admin_busy=false;g_active=true;
+ assert(ota_service_try_get_panel_status(NULL,&upgrading,&admin) && upgrading && !admin);
+ g_active=false;g_remote_cleanup_busy=true;
+ assert(ota_service_try_get_panel_status(NULL,&upgrading,NULL) && upgrading);
+ g_remote_cleanup_busy=false;g_snapshot.state=OTA_STATE_REBOOTING;
+ assert(ota_service_try_get_panel_status(NULL,&upgrading,NULL) && upgrading);
+ g_snapshot.state=OTA_STATE_IDLE;
+ puts("PASS panel OTA status: no lock wait, preserved prior snapshot, separate OTA and admin state");
  OtaManifest local={.source=OTA_SOURCE_LOCAL,.target=OTA_TARGET_ESP,.timeout_seconds=300};
  strcpy(local.url,"http://firmware.example/panel.bin");
- assert(ota_service_start_remote(&local)==OTA_RESULT_TLS_REQUIRED&&!authenticated&&!reserved&&!notified);
+ assert(ota_service_start_remote(&local)==OTA_RESULT_OK&&authenticated==1&&reserved==1&&notified==1);
+ assert(g_manifest.source==OTA_SOURCE_LOCAL);
+ strcpy(local.url,"ftp://firmware.example/panel.bin");
+ assert(ota_service_start_remote(&local)==OTA_RESULT_TLS_REQUIRED&&authenticated==1&&reserved==1&&notified==1);
  strcpy(local.url,"https://firmware.example/panel.bin");
- assert(ota_service_start_remote(&local)==OTA_RESULT_OK&&authenticated==1&&reserved==1&&notified==1&&g_remote_cleanup_busy&&!g_remote_reboot_pending);
+ assert(ota_service_start_remote(&local)==OTA_RESULT_OK&&authenticated==2&&reserved==2&&notified==2&&g_remote_cleanup_busy&&!g_remote_reboot_pending);
  int size;assert(http_client_init_with_fallback(&local,&size)==(void *)3&&size==1024);
  assert(actual.crt_bundle_attach==esp_crt_bundle_attach&&!actual.skip_cert_common_name_check);
  char detail[100];int status;int64_t length;
  redirect_http=true;assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_TLS_REQUIRED&&opens==1&&!closed);
+ strcpy(g_manifest.url,"http://firmware.example/panel.bin");
+ opens=response_index=closed=0;
+ assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_OK&&opens==2&&closed==1);
+ g_manifest=local;
  opens=response_index=closed=0;redirect_http=false;
  assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_OK&&opens==2&&closed==1);
  opens=response_index=closed=0;url_error=true;
  assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_TLS_REQUIRED&&opens==1);
  url_error=false;OtaManifest cloud=local;cloud.source=OTA_SOURCE_MQTT;
- assert(http_client_init_with_fallback(&cloud,&size)==(void *)3&&!actual.crt_bundle_attach&&actual.skip_cert_common_name_check);
+ assert(http_client_init_with_fallback(&cloud,&size)==(void *)3&&actual.crt_bundle_attach&&!actual.skip_cert_common_name_check);
+ g_manifest=cloud;redirect_http=true;opens=response_index=closed=0;
+ assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_TLS_REQUIRED&&opens==1&&!closed);
+ redirect_http=false;
+ custom_origin=true;
+ assert(http_client_init_with_fallback(&cloud,&size)==(void *)3&&actual.crt_bundle_attach&&!actual.skip_cert_common_name_check);
+ opens=response_index=closed=0;
+ assert(prepare_http_download((void *)3,1000,&status,&length,detail,sizeof(detail))==OTA_RESULT_TLS_REQUIRED&&opens==1&&!closed);
  assert(ota_service_start_remote(NULL)==OTA_RESULT_INVALID_PARAMS);
- puts("PASS panel OTA TLS: production HTTPS admission, CA bundle and hostname verification, HTTPS redirects, no downgrade or unreadable redirect, existing cloud config retained");
+ puts("PASS panel OTA transport: HTTP and HTTPS admission, certificate policy, redirects, and HTTPS downgrade rejection");
 }
-'''.replace('\nFUNCTIONS\n','\n'+'\n'.join(function(n) for n in ['prepare_http_download','http_client_init_with_fallback','ota_service_start_remote'])+'\n')
+'''.replace('\nFUNCTIONS\n','\n'+'\n'.join(function(n) for n in ['prepare_http_download','http_client_init_with_fallback','ota_service_start_remote','ota_service_try_get_panel_status'])+'\n')
 path=root/'tmp/panel_ota_tls_test.c';path.write_text(test,encoding='utf-8');exe=path.with_suffix('.exe')
-subprocess.run([sys.argv[1],'-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-I'+str(root.parent/'esp32_direct/main/ota'),str(path),'-o',str(exe)],check=True)
+subprocess.run([sys.argv[1],'-save-temps=obj','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-I'+str(root.parent/'esp32_direct/main/ota'),str(path),'-o',str(exe)],check=True)
 subprocess.run([str(exe)],check=True)

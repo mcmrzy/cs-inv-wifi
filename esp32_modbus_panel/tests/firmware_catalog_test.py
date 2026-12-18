@@ -21,6 +21,7 @@ typedef int StaticSemaphore_t;
 typedef int *SemaphoreHandle_t;
 static unsigned clock_time=1000,rng=1,starts,publishes;
 static bool held,publish_ok=true,ota_busy;
+static bool allow_http_origin=true;
 static char g_device_sn[SN_MAX_LEN]="MB00001122334455",wire[256];
 static OtaManifest submitted;
 static int64_t esp_timer_get_time(void){return (int64_t)clock_time*1000;}
@@ -29,12 +30,13 @@ static SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *s){retur
 static int xSemaphoreTake(SemaphoreHandle_t s,unsigned wait){assert(s&&wait==50&&!held);held=true;return 1;}
 static void xSemaphoreGive(SemaphoreHandle_t s){assert(s&&held);held=false;}
 bool ota_service_is_busy(void){return ota_busy;}
+bool panel_servers_allow_ota(const char *url){return allow_http_origin||strncmp(url,"http://",7);}
 OtaResult ota_service_start_remote(const OtaManifest *m){submitted=*m;starts++;return OTA_RESULT_OK;}
 bool full_panel_rpc_publish(const char *p,size_t n){assert(n<sizeof(wire));memcpy(wire,p,n);wire[n]=0;publishes++;return publish_ok;}
 SOURCE
 static char reply[1900];
 static void build(const char *version,const char *url,unsigned total){
- snprintf(reply,sizeof(reply),"{\"v\":1,\"action\":\"catalog\",\"sn\":\"%s\",\"request_id\":\"%s\",\"epoch\":%u,\"index\":%u,\"total\":%u,\"status\":\"ok\",\"firmware\":{\"id\":7,\"target_chip\":\"esp\",\"model\":\"6KU\",\"version\":\"%s\",\"file_url\":\"%s\",\"file_size\":100000,\"file_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"security_version\":0,\"release_signature\":\"\",\"changelog\":\"Improved screen\"}}",g_device_sn,request_id,epoch,view.index,total,version,url);
+ snprintf(reply,sizeof(reply),"{\"v\":1,\"action\":\"catalog\",\"sn\":\"%s\",\"request_id\":\"%s\",\"epoch\":%u,\"index\":%u,\"total\":%u,\"status\":\"ok\",\"firmware\":{\"id\":7,\"target_chip\":\"esp\",\"model\":\"6KU\",\"version\":\"%s\",\"file_url\":\"%s\",\"file_size\":100000,\"file_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"security_version\":7,\"release_signature\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\",\"changelog\":\"Improved screen\"}}",g_device_sn,request_id,epoch,view.index,total,version,url);
 }
 static void receive(void){assert(panel_firmware_catalog_receive((uint8_t *)reply,strlen(reply),false));}
 int main(void){
@@ -49,6 +51,12 @@ int main(void){
  char *id=strstr(reply,"request_id\":\"")+13;char c=*id;*id='f';receive();assert(view.state==PANEL_CATALOG_LOADING);*id=c;
  receive();assert(panel_firmware_catalog_snapshot(&s)&&s.state==PANEL_CATALOG_READY&&s.total==2&&s.index==0&&!s.current_version);
  assert(!strcmp(s.version,"0.5.0-modbus-full")&&!strcmp(s.changelog,"Improved screen"));
+ assert(submitted.security_version==0);
+ manifest.signature[0]=0;
+ assert(panel_firmware_catalog_start()==OTA_RESULT_SIGNATURE_REQUIRED && !starts);
+ manifest.signature[0]='A';manifest.security_version=0;
+ assert(panel_firmware_catalog_start()==OTA_RESULT_SIGNATURE_INVALID && !starts);
+ manifest.security_version=7;
  assert(panel_firmware_catalog_start()==OTA_RESULT_OK&&starts==1);
  assert(submitted.source==OTA_SOURCE_LOCAL&&submitted.target==OTA_TARGET_ESP&&submitted.timeout_seconds==300);
  assert(!strncmp(submitted.task_id,"panel-",6));assert(panel_firmware_catalog_start()==OTA_RESULT_DUPLICATE&&starts==1);
@@ -56,7 +64,17 @@ int main(void){
  build(FIRMWARE_VERSION,"https://firmware.example.com/panel.bin",2);receive();assert(view.current_version&&panel_firmware_catalog_start()==OTA_RESULT_INVALID_PARAMS);
  assert(panel_firmware_catalog_refresh());build("0.4.11","https://firmware.example.com/panel.bin",2);receive();assert(view.current_version&&!strcmp(manifest.version,"0.4.11"));
  assert(!panel_firmware_catalog_select(2));
- assert(panel_firmware_catalog_refresh());build("0.6","http://bad.example/panel.bin",1);receive();assert(view.state==PANEL_CATALOG_ERROR&&starts==1);
+ assert(panel_firmware_catalog_refresh());build("0.6","http://firmware.example.com/panel.bin",1);receive();assert(view.state==PANEL_CATALOG_READY&&starts==1);
+ assert(!strcmp(manifest.url,"http://firmware.example.com/panel.bin"));
+ for(unsigned use_http=0;use_http<2;use_http++){
+  allow_http_origin=use_http;
+  assert(panel_firmware_catalog_refresh());build("0.6","https://firmware.example.com/panel.bin",1);
+  cJSON *message=cJSON_Parse(reply);assert(message);
+  assert(cJSON_AddStringToObject(cJSON_GetObjectItem(message,"firmware"),"file_url_http","http://firmware.example.com/panel.bin"));
+  assert(cJSON_PrintPreallocated(message,reply,sizeof(reply),false));cJSON_Delete(message);
+  receive();assert(view.state==PANEL_CATALOG_READY&&!strncmp(manifest.url,use_http?"http://":"https://",use_http?7:8));
+ }
+ assert(panel_firmware_catalog_refresh());build("0.6","ftp://bad.example/panel.bin",1);receive();assert(view.state==PANEL_CATALOG_ERROR&&starts==1);
  assert(panel_firmware_catalog_refresh());build("0.6","https://ok.example/panel.bin",1);strcpy(old,reply);
  panel_firmware_catalog_network(false);panel_firmware_catalog_network(true);assert(panel_firmware_catalog_refresh());strcpy(reply,old);receive();assert(view.state==PANEL_CATALOG_LOADING);
  clock_time+=15000;panel_firmware_catalog_process();assert(view.state==PANEL_CATALOG_TIMEOUT);receive();assert(view.state==PANEL_CATALOG_TIMEOUT);
@@ -68,7 +86,7 @@ int main(void){
  ota_busy=true;unsigned before=publishes;assert(!panel_firmware_catalog_refresh()&&publishes==before);ota_busy=false;
  clock_time=UINT32_MAX-200;assert(panel_firmware_catalog_refresh());clock_time=14800;panel_firmware_catalog_process();assert(view.state==PANEL_CATALOG_TIMEOUT);
  assert(!panel_firmware_catalog_receive((uint8_t *)"{\"action\":\"start\"}",18,false));
- assert(!held);puts("PASS firmware catalog: real parser, nonblocking request, epoch/SN/request correlation, retained/stale/HTTP rejection, timeout/wrap, one local OTA start and current-version guard");
+ assert(!held);puts("PASS firmware catalog: HTTP preference and HTTPS origin fallback, correlation, timeout, and local OTA start");
 }
 '''.replace('\nSOURCE\n','\n'+source+'\n')
 fixture=root/'tmp/catalog_backend_reply.json'
@@ -87,5 +105,5 @@ if fixture.exists():
 else:test=test.replace('CONTRACT_FIXTURE','')
 path=root/'tmp/firmware_catalog_test.c';path.write_text(test,encoding='utf-8');exe=path.with_suffix('.exe')
 sdk=Path('D:/.espressif/v5.5.4/esp-idf/components/json/cJSON')
-subprocess.run([sys.argv[1],'-std=c11','-Wall','-Wextra','-Werror','-I'+str(root/'full'),'-I'+str(root.parent/'esp32_direct/main/ota'),'-I'+str(sdk),str(path),str(sdk/'cJSON.c'),'-o',str(exe)],check=True)
+subprocess.run([sys.argv[1],'-save-temps=obj','-std=c11','-Wall','-Wextra','-Werror','-I'+str(root/'full'),'-I'+str(root.parent/'esp32_direct/main/ota'),'-I'+str(sdk),str(path),str(sdk/'cJSON.c'),'-o',str(exe)],check=True)
 subprocess.run([str(exe)],check=True)

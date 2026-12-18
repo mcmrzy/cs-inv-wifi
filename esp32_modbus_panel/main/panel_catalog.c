@@ -2,6 +2,16 @@
 #include <stdio.h>
 #include <string.h>
 
+static uint16_t charge_current_max_code(panel_profile_t profile)
+{
+    switch (profile) {
+    case PANEL_PROFILE_12KU: return 16;
+    case PANEL_PROFILE_6KU:
+    case PANEL_PROFILE_6KU_PARALLEL: return 12;
+    default: return 10;
+    }
+}
+
 uint16_t panel_battery_suggestion(const panel_snapshot_t *s, uint16_t address,
                                  uint16_t charge_deciamp, uint16_t charge_decivolt,
                                  uint16_t discharge_decivolt)
@@ -11,7 +21,11 @@ uint16_t panel_battery_suggestion(const panel_snapshot_t *s, uint16_t address,
        !panel_fresh(s,0x150) || !panel_value(s,0x150,&mode) || mode!=4 ||
        !panel_fresh(s,0x42) || !panel_value(s,0x42,&state) || state!=2)return 0;
     uint16_t value=0;
-    if(address==0x4106)value=charge_deciamp/100U; /* Round down to a supported 10 A step. */
+    if(address==0x4106){
+        uint16_t maximum=charge_current_max_code(panel_effective_profile(s));
+        value=charge_deciamp/100U; /* Never round above the battery limit. */
+        if(value>maximum)value=maximum;
+    }
     else if(address==0x4109 && panel_fresh(s,0x159) && panel_value(s,0x159,&other) &&
             other>discharge_decivolt && other<charge_decivolt)
         value=discharge_decivolt;
@@ -20,6 +34,85 @@ uint16_t panel_battery_suggestion(const panel_snapshot_t *s, uint16_t address,
         value=charge_decivolt;
     return value && panel_setting_allowed(s,address,value)?value:0;
 }
+bool panel_battery_auto_custom_mode(const panel_snapshot_t *s)
+{
+    panel_profile_t profile=panel_effective_profile(s);
+    if(profile!=PANEL_PROFILE_2KU && profile!=PANEL_PROFILE_3KU &&
+       profile!=PANEL_PROFILE_6KU_PARALLEL && profile!=PANEL_PROFILE_12KU)return false;
+    uint16_t state, mode;
+    return panel_fresh(s,0x42) && panel_value(s,0x42,&state) && state==2 &&
+           panel_fresh(s,0x150) && panel_value(s,0x150,&mode) && mode<4 &&
+           panel_setting_allowed(s,0x4107,4);
+}
+
+/* Only use a setting with independent current-limit readback. A zero
+ * recommendation denotes no supported positive limit, never a stop command. */
+uint16_t panel_battery_auto_charge_limit(const panel_snapshot_t *s,
+                                        uint16_t charge_deciamp, uint16_t charge_decivolt,
+                                        uint16_t discharge_decivolt)
+{
+    uint16_t raw, current;
+    if(panel_effective_profile(s)!=PANEL_PROFILE_3KU ||
+       !panel_fresh(s,0x0179) || !panel_value(s,0x0179,&raw) ||
+       !panel_setting_decode_current(s,0x4106,raw,&current))return 0;
+    uint16_t limit=panel_battery_suggestion(s,0x4106,charge_deciamp,
+                                           charge_decivolt,discharge_decivolt);
+    return limit<current?limit:0;
+}
+
+uint16_t panel_battery_restore_charge_limit(const panel_snapshot_t *s, uint16_t charge_deciamp,
+                                            uint16_t charge_decivolt, uint16_t discharge_decivolt,
+                                            uint16_t ceiling, uint16_t applied)
+{
+    uint16_t raw, current;
+    if(!applied || ceiling<=applied || panel_effective_profile(s)!=PANEL_PROFILE_3KU ||
+       !panel_fresh(s,0x179) || !panel_value(s,0x179,&raw) ||
+       !panel_setting_decode_current(s,0x4106,raw,&current) || current!=applied)return 0;
+    uint16_t limit=panel_battery_suggestion(s,0x4106,charge_deciamp,charge_decivolt,discharge_decivolt);
+    if(limit>ceiling)limit=ceiling;
+    return limit>current?limit:0;
+}
+
+uint16_t panel_battery_auto_charge_voltage(const panel_snapshot_t *s, uint16_t address,
+                                           uint16_t charge_decivolt, uint16_t discharge_decivolt)
+{
+    panel_profile_t profile=panel_effective_profile(s);
+    if(profile!=PANEL_PROFILE_2KU && profile!=PANEL_PROFILE_3KU &&
+       profile!=PANEL_PROFILE_6KU_PARALLEL && profile!=PANEL_PROFILE_12KU)return 0;
+    uint16_t mode, state, cv, float_voltage;
+    if(!discharge_decivolt || charge_decivolt<=discharge_decivolt ||
+       !panel_fresh(s,0x42) || !panel_value(s,0x42,&state) || state!=2 ||
+       !panel_fresh(s,0x150) || !panel_value(s,0x150,&mode) || mode!=4 ||
+       !panel_fresh(s,0x177) || !panel_value(s,0x177,&cv) ||
+       !panel_fresh(s,0x178) || !panel_value(s,0x178,&float_voltage) ||
+       !panel_setting_allowed(s,0x410a,cv) || !panel_setting_allowed(s,0x410b,float_voltage) ||
+       !panel_setting_allowed(s,address,charge_decivolt))return 0;
+    if(address==0x410b && float_voltage>charge_decivolt && cv>=charge_decivolt)
+        return charge_decivolt;
+    if(address==0x410a && cv>charge_decivolt && float_voltage<=charge_decivolt &&
+       float_voltage>discharge_decivolt)return charge_decivolt;
+    return 0;
+}
+
+uint16_t panel_battery_restore_charge_voltage(const panel_snapshot_t *s, uint16_t address,
+    uint16_t charge_decivolt, uint16_t discharge_decivolt, uint16_t ceiling, uint16_t applied)
+{
+    uint16_t mode, state, cv, floating;
+    if((address!=0x410a && address!=0x410b) || !applied || ceiling<=applied ||
+       !discharge_decivolt || charge_decivolt<=discharge_decivolt ||
+       !panel_fresh(s,0x42) || !panel_value(s,0x42,&state) || state!=2 ||
+       !panel_fresh(s,0x150) || !panel_value(s,0x150,&mode) || mode!=4 ||
+       !panel_fresh(s,0x177) || !panel_value(s,0x177,&cv) ||
+       !panel_fresh(s,0x178) || !panel_value(s,0x178,&floating) ||
+       !panel_setting_allowed(s,0x410a,cv) || !panel_setting_allowed(s,0x410b,floating))
+        return 0;
+    if((address==0x410a?cv:floating)!=applied || floating>cv)return 0;
+    uint16_t target=charge_decivolt<ceiling?charge_decivolt:ceiling;
+    if(address==0x410b && target>cv)target=cv;
+    return target>applied && target>discharge_decivolt &&
+        panel_setting_allowed(s,address,target)?target:0;
+}
+
 /* V1.27 WF_UserSet writes are completion latches (03 -> FFFF).
  * WF_BAT 0177/0178 are charge voltage setpoints, not measured battery voltage.
  * Time setpoints use minutes/days on write but hours in WF_BAT readback. */
@@ -52,13 +145,13 @@ static const panel_setting_t settings[] = {
     {0x411b,0xffff,"发电机额定功率","kW",10},
     {0x411c,0xffff,"发电机最大功率","kW",10},
     {0x411d,0xffff,"消除发电机告警","",1},
-    {0x411e,0xffff,"逆变器电池协议","",1},
+    {0x411e,0x0190,"逆变器电池协议","",1},
     {0x411f,0xffff,"BMS地址","",1},
     {0x4120,0x019e,"低SOC关机","%",1},
     {0x4121,0x01a0,"转电池SOC","%",1},
     {0x4122,0x019f,"转市电SOC","%",1},
     {0x4123,0xffff,"开关机","",1},
-    {0x4125,0x0350,"逆变器自动熄屏","",1},
+    {0x4125,0x0350,"自动熄屏联动","",1},
     {0x4127,0x0351,"过温重启","",1},
     {0x4128,0x0351,"过载重启","",1},
     {0x4129,0x0351,"过载转旁路","",1},
@@ -139,8 +232,9 @@ static bool profile_conflict(const panel_snapshot_t *s)
            panel_fresh(s,0x38) && panel_fresh(s,0x39);
 }
 
-static bool unsupported_profile(const panel_snapshot_t *s)
+static bool unsupported_profile(const panel_snapshot_t *s,uint16_t address)
 {
+    if((address==0x411e || address==0x411f) && panel_bms_profile(s))return false;
     return (s->config.profile_override!=PANEL_PROFILE_UNKNOWN &&
             !panel_profile_supported(panel_effective_profile(s))) ||
            (s->detected_profile!=PANEL_PROFILE_UNKNOWN && !panel_profile_supported(s->detected_profile));
@@ -171,7 +265,7 @@ panel_setting_access_t panel_setting_access(const panel_snapshot_t *s,uint16_t a
     if(!s || !panel_online(s))return PANEL_ACCESS_OFFLINE;
     if(!panel_value(s,0x42,&state) || state<2 || state>8 || state==7)
         return PANEL_ACCESS_STATE;
-    if(!panel_setting_find(address) || unsupported_profile(s))return PANEL_ACCESS_UNSUPPORTED;
+    if(!panel_setting_find(address) || unsupported_profile(s,address))return PANEL_ACCESS_UNSUPPORTED;
     if(panel_is_3ku(s)){
         if(profile_conflict(s))return PANEL_ACCESS_PROFILE_CONFLICT;
         if(panel_effective_profile(s)!=PANEL_PROFILE_3KU)return PANEL_ACCESS_MODEL;
@@ -267,6 +361,7 @@ const panel_setting_t *panel_setting(size_t index)
 bool panel_setting_decode_current(const panel_snapshot_t *s,uint16_t address,uint16_t raw,uint16_t *value)
 {
     if(!s || !value)return false;
+    if(address==0x411e && raw>6)return false;
     uint16_t flags_reg=panel_setting_current_flags(address);
     if(flags_reg!=0xffff){
         uint16_t flags;
@@ -323,7 +418,6 @@ uint16_t panel_setting_current_address(const panel_snapshot_t *s,const panel_set
     if(!s || !setting)return 0xffff;
     if(panel_is_3ku(s)){
         if(setting->address==0x4106)return 0x0179;
-        if(setting->address==0x411e)return 0x0190;
     }
     /* WF_BAT's generic 0..4 enum cannot identify PWR4KL's 0..8 setting. */
     if(setting->address==0x4107 && (s->config.profile_override==PANEL_PROFILE_4KL ||
@@ -339,7 +433,7 @@ uint16_t panel_setting_current_flags(uint16_t address)
 const char *panel_profile_name(panel_profile_t profile)
 {
     static const char *const names[] = {
-        "未知/自动", "6KU", "6KU Parallel", "不支持", "12KU", "2KU", "不支持", "3KU"
+        "未知/自动", "6KU", "6KU Parallel", "5KU", "12KU", "2KU", "4KL", "3KU"
     };
     return (unsigned)profile < PANEL_PROFILE_COUNT ? names[profile] : names[0];
 }
@@ -361,14 +455,26 @@ static panel_profile_t profile_code(uint16_t code)
 
 panel_profile_t panel_detect_profile(uint16_t id38, uint16_t id39)
 {
-    /* Table identifies 0039; revision history moves the code into 0038. Only
-     * unambiguous known, full-word codes are hints. Never enable writes here. */
+    /* The 3KU table puts the customer ID in 0038 and the model in 0039.
+     * A customer ID can match another model code. Retain the legacy path below. */
+    if (id39 == 0x50) return PANEL_PROFILE_3KU;
     panel_profile_t a = profile_code(id38), b = profile_code(id39);
     if (a && b && a != b)
         return panel_profile_same_family(a,b)?PANEL_PROFILE_6KU_PARALLEL:PANEL_PROFILE_UNKNOWN;
     if (a && (id39 == 0 || b == a)) return a;
     if (b && (id38 == 0 || id38 == 1 || a == b)) return b;
     return PANEL_PROFILE_UNKNOWN;
+}
+
+/* V1.27 WF_Version: 40/43 = 12 kW, 41/44 = 10 kW, 42/45 = 8 kW.
+ * Keep the static LCD rating through missed polls, independently of the
+ * fresh two-reply check for configuration and battery permissions. */
+uint8_t panel_lcd_12ku_kw(const panel_snapshot_t *s,uint16_t id38,uint16_t id39)
+{
+    if((s->config.profile_override && s->config.profile_override!=PANEL_PROFILE_12KU) ||
+       panel_detect_profile(id38,id39)!=PANEL_PROFILE_12KU)return 0;
+    uint16_t code=id39?id39:id38;
+    return (uint8_t)(12U-2U*((code-0x40U)%3U));
 }
 
 bool panel_observe_identity(panel_snapshot_t *s,uint16_t id38,uint16_t id39,uint32_t now)
@@ -379,10 +485,12 @@ bool panel_observe_identity(panel_snapshot_t *s,uint16_t id38,uint16_t id39,uint
         panel_value(s,0x38,&prior38) && panel_value(s,0x39,&prior39) && prior38==id38 && prior39==id39;
     panel_store(s,0x38,id38,now);panel_store(s,0x39,id39,now);
     s->detected_profile=panel_detect_profile(id38,id39);
-    uint8_t next=matched && panel_profile_supported(s->detected_profile)?s->detected_profile:PANEL_PROFILE_UNKNOWN;
+    s->lcd_12ku_kw=panel_lcd_12ku_kw(s,id38,id39);
+    uint8_t next=matched?s->detected_profile:PANEL_PROFILE_UNKNOWN;
     if(s->auto_profile==next)return false;
     s->auto_profile=next;
     if(s->config.profile_override!=PANEL_PROFILE_UNKNOWN)return false;
+    panel_invalidate(s,0x140);panel_invalidate(s,0x2a1);panel_invalidate(s,0x410e);panel_invalidate(s,0x410f);
     memset(s->setting_reads,0,sizeof(s->setting_reads));
     s->context_generation++;
     return true;
@@ -440,18 +548,37 @@ static bool voltage_allowed(panel_profile_t profile, uint16_t battery,
     return between(value, low * factor, high * factor);
 }
 
+int panel_power_output_state(const panel_snapshot_t *s)
+{
+    uint16_t voltage;
+    if(!panel_fresh(s,PANEL_OUTPUT_VOLTAGE_REG) || !panel_value(s,PANEL_OUTPUT_VOLTAGE_REG,&voltage))
+        return -1;
+    /* Output voltage in 0.1 V units. Transitions and sentinels are unknown. */
+    if(voltage>=2000 && voltage<=2600)return 1;
+    return voltage<=50?0:-1;
+}
+
 bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t value)
 {
     uint16_t state;
-    if (!s || !panel_setting_find(address) || value == 0xffff || unsupported_profile(s) ||
+    if (!s || !panel_setting_find(address) || value == 0xffff || unsupported_profile(s,address) ||
         !panel_online(s) || !panel_fresh(s,0x42) || !panel_value(s,0x42,&state) ||
         state < 2 || state > 8 || state == 7) return false;
     panel_profile_t profile = panel_effective_profile(s);
+    if((address==0x411e || address==0x411f) && profile==PANEL_PROFILE_UNKNOWN && panel_bms_profile(s))
+        return address==0x411e?value<=6:value<=15 || value==0xfff1 || value==0xfff2;
     uint16_t identity_word;
     if(s->config.profile_override==PANEL_PROFILE_UNKNOWN && profile==PANEL_PROFILE_UNKNOWN &&
        (s->detected_profile!=PANEL_PROFILE_UNKNOWN || panel_value(s,0x39,&identity_word)))return false;
     if(s->detected_profile==PANEL_PROFILE_3KU && profile!=PANEL_PROFILE_3KU)return false;
     bool known = panel_profile_supported(profile) && !profile_conflict(s);
+    if(address==0x4123){
+        if(!known || s->scanning)return false;
+        if(value==0)return true; /* Disable remote power control without switching AC. */
+        if(!panel_power_changes_output(address,value) ||
+           panel_power_output_state(s)!=(value==1?0:1))return false;
+        return value==1 ? state==2 || (state==8 && !panel_is_3ku(s)) : between(state,3,6);
+    }
     bool parallel = profile==PANEL_PROFILE_6KU_PARALLEL || profile==PANEL_PROFILE_12KU;
     if(panel_is_3ku(s)){
         if(!known || profile!=PANEL_PROFILE_3KU || fixed_3ku(address) ||
@@ -461,7 +588,7 @@ bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t
         case 0x4102:return value<=2;
         case 0x4104:return value<=3;
         case 0x4105:return between(value,2,40); /* Common range of the documented 40A/60A variants. */
-        case 0x4106:return value<=10;
+        case 0x4106:return value<=charge_current_max_code(profile);
         case 0x4114:case 0x4115:case 0x4116:
             if(!panel_fresh(s,0x150) || !panel_value(s,0x150,&battery) || battery>1)return false;
             if(address==0x4116)return between(value,1,90);
@@ -472,7 +599,6 @@ bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t
             if(value==0xfff1)return true;
             if(!panel_fresh(s,0x150) || !panel_value(s,0x150,&battery) || battery!=2)return false;
             break;
-        case 0x4123:return value==0 || (value==1 && state==2) || (value==2 && between(state,3,6));
         case 0x4124:return value<=1;
         case 0x414b:return false;
         case 0x41a6:return value<=1;
@@ -487,7 +613,7 @@ bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t
     case 0x4116:return between(value,1,90);
     case 0x414b:return between(value,5,90) || value==0xfff1;
     case 0x4101: return value <= 1;
-    case 0x4103: case 0x4104: case 0x4123: return value <= 2;
+    case 0x4103: case 0x4104: return value <= 2;
     case 0x411e: return value <= 6;
     case 0x4119: return between(value,5,900) || value == 0xfff1 || value == 0xfff2;
     case 0x4120: return between(value,5,50) || value == 0xfff1;
@@ -533,8 +659,7 @@ bool panel_setting_allowed(const panel_snapshot_t *s, uint16_t address, uint16_t
             (value >= 10 && value <= limit && value % 10U == 0);
     }
     case 0x4106: {
-        unsigned limit = profile == PANEL_PROFILE_12KU ? 16 : profile == PANEL_PROFILE_2KU ? 10 : 12;
-        return value <= limit && (value != 0 || !parallel);
+        return value <= charge_current_max_code(profile) && (value != 0 || !parallel);
     }
     case 0x4107:
         return panel_fresh(s,0x150) && value <= 4;
@@ -620,7 +745,7 @@ void panel_setting_format_profile(panel_profile_t profile,uint16_t address,
         const char *name=profile==PANEL_PROFILE_3KU && raw==1?"光伏优先":names[raw];
         snprintf(out,size,"%s",name);
     } else if (address == 0x4103 && raw <= 2) {
-        static const char *const names[] = {"宽电压范围","窄电压范围","发电机输入"};
+        static const char *const names[] = {"家用设备模式(APP)","计算机设备模式(UPS)","发电机模式(GEN)"};
         snprintf(out,size,"%s",names[raw]);
     } else if (address == 0x4104 && (raw <= 2 || (raw==3 && profile==PANEL_PROFILE_3KU))) {
         static const char *const names[] = {"光伏与市电","仅光伏","光伏优先","市电优先"};

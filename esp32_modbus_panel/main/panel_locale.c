@@ -1,34 +1,51 @@
 #include "panel_locale.h"
 #include <stdint.h>
 #include <string.h>
-typedef struct {uint16_t zh,en;} translation_t;
 #include "panel_locale_terms.inc"
+
+/* Compare a source prefix or copy the translation, without allocating a
+ * decoded dictionary. The generator verifies the maximum token depth. */
+static size_t expand(const uint8_t *p,const uint8_t *end,const uint8_t dict[256][2],
+                     const char *source,char *out,size_t room)
+{
+    uint8_t stack[12];
+    unsigned top=0;
+    size_t n=0;
+    while((top || p!=end) && n<room){
+        uint8_t c=top?stack[--top]:*p++;
+        while(dict[c][0]){
+            stack[top++]=dict[c][1];
+            c=dict[c][0];
+        }
+        if(source){
+            if((uint8_t)source[n]!=c)return 0;
+        }else out[n]=(char)c;
+        n++;
+    }
+    return n;
+}
 
 void panel_locale_english(char *text,size_t capacity)
 {
     if(!text || !capacity)return;
-    char translated[256];size_t used=0;
+    char translated[256];
+    size_t used=0;
     const char *source=text;
     while(*source && used+1<sizeof(translated)){
-        const char *replacement=NULL;size_t consumed=1;
-        if((unsigned char)*source>=0x80 || *source=='B' || *source=='P' || *source=='C' || *source=='M' || *source=='6'){
-            size_t matched=0;
-            for(size_t i=0;i<sizeof(terms)/sizeof(terms[0]);i++){
-                const char *zh=zh_text+terms[i].zh;
-                size_t n=strlen(zh);
-                if(n>matched && !strncmp(source,zh,n)){
-                    replacement=en_text+terms[i].en;consumed=n;matched=n;
-                }
+        size_t consumed=0;
+        if((uint8_t)*source>=0x80 || strchr("BPCM6",*source)){
+            for(const uint8_t *p=terms;*p;p+=*p){
+                if(p[1]!=(uint8_t)*source)continue;
+                const uint8_t *value=p+3+p[2];
+                consumed=expand(p+3,value,zh_pairs,source,NULL,SIZE_MAX);
+                if(!consumed)continue;
+                used+=expand(value,p+*p,en_pairs,NULL,translated+used,sizeof(translated)-1-used);
+                break;
             }
         }
-        if(replacement){
-            size_t n=strlen(replacement);
-            if(n>sizeof(translated)-1-used)n=sizeof(translated)-1-used;
-            memcpy(translated+used,replacement,n);used+=n;
-        }else translated[used++]=*source;
-        source+=consumed;
+        if(consumed)source+=consumed;
+        else translated[used++]=*source++;
     }
-    translated[used]=0;
     if(used>=capacity)used=capacity-1;
     memcpy(text,translated,used);text[used]=0;
 }

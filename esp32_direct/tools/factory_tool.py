@@ -2,7 +2,7 @@
 Use: python factory_tool.py --port COM11 inspect
 Requires pyserial only for physical commands, not codec/limits/report tests.
 """
-import argparse, contextlib, datetime, json, math, sqlite3, struct, time, zlib
+import argparse, contextlib, datetime, json, math, re, sqlite3, struct, time, zlib
 from pathlib import Path
 LEGACY_FIELDS=(('sn',32),('product',32),('model',32),('hw_system',16),('hw_controller',16),('hw_dsp',16),('hw_bms',16),('batch',32),('production_time',24),('calibration_version',32),('calibration_summary',64))
 EXTENSION_FIELDS=tuple((role+'_'+name,size) for role in ('controller','dsp','bms','power') for name,size in (('type',16),('code',32),('sn',32)))+(('hw_power',16),('work_order',32),('station_id',32))
@@ -11,6 +11,13 @@ MAX_PAYLOAD=4096
 class FirmwareError(RuntimeError):
  def __init__(self,reply):
   self.reply=reply;self.code=reply.get('result','DEVICE_ERROR');super().__init__(str(reply))
+def require_mac(expected,actual=None):
+ expected=str(expected or '').upper()
+ if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',expected):raise ValueError('请重新识别本台设备，缺少有效的预期 MAC')
+ raw=bytes.fromhex(expected.replace(':',''))
+ if raw[0]&1 or not any(raw):raise ValueError('预期 MAC 无效，请重新识别本台设备')
+ if actual is not None and expected!=str(actual or '').upper():raise ValueError('设备 MAC 已改变，请重新识别并核对本台工单')
+ return expected
 def frame(command,request_id,payload):
  if len(payload)>MAX_PAYLOAD: raise ValueError('payload too long')
  body=struct.pack('<BBIH',1,command,request_id,len(payload))+payload
@@ -101,13 +108,14 @@ def verify_runtime_identity(snapshot):
   raise RuntimeError('identity is not verified active after reboot: runtime SN/generation/pending evidence must match')
  return identity
 
-def reserve_identity(db,sn,mac):
+def reserve_identity(db,sn,mac,*,commit=True):
  db.execute('CREATE TABLE IF NOT EXISTS devices(sn TEXT PRIMARY KEY,mac TEXT UNIQUE,status TEXT NOT NULL)')
  old=db.execute('SELECT mac FROM devices WHERE sn=?',(sn,)).fetchone()
  if old and old[0]!=mac:raise RuntimeError('SN reserved for another MAC')
  old=db.execute('SELECT sn FROM devices WHERE mac=?',(mac,)).fetchone()
  if old and old[0]!=sn:raise RuntimeError('MAC already reserved for another SN')
- db.execute('INSERT OR IGNORE INTO devices VALUES(?,?,?)',(sn,mac,'reserved'));db.commit()
+ db.execute('INSERT OR IGNORE INTO devices VALUES(?,?,?)',(sn,mac,'reserved'))
+ if commit:db.commit()
 
 def query_bms_identity(client,timeout=20):
  report=client.request(7,b'\1');deadline=time.monotonic()+timeout

@@ -35,6 +35,7 @@ typedef void *TaskHandle_t;
 #define MALLOC_CAP_INTERNAL 1
 #define MALLOC_CAP_8BIT 2
 #define ESP_LOGW(tag,fmt,...) do { (void)(tag); if (false) printf(fmt,__VA_ARGS__); } while(0)
+#define ESP_LOGI ESP_LOGW
 static const char *TAG="app";
 DECLARATIONS
 static uint32_t clock_ms=20000;
@@ -54,6 +55,7 @@ static bool ble_prov_is_ready(void){return live;}
 static bool ble_prov_start_failed(void){return failed;}
 static bool ble_prov_recover_start_failure(void){assert(admin);cleanups++;failed=false;live=false;return true;}
 static bool start_ble_services(void){assert(admin);starts++;live=ble_available;return live;}
+static void wifi_sta_poll_recovery(void){}
 static bool wifi_sta_try_init(void){assert(starts>0);wifi_attempts++;return wifi_available;}
 static bool start_saved_wifi(bool advance){assert(!advance&&!admin);wifi_connects++;return true;}
 static void sntp_sync_init(void){assert(wifi_connects==1);}

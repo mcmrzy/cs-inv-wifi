@@ -10,7 +10,7 @@ static panel_command_t c;
 static void value(uint16_t address,uint16_t raw){assert(panel_store(&s,address,raw,s.now_ms));}
 static void setup(panel_ui_t *u){
  memset(&s,0,sizeof(s));s.now_ms=1000;s.context_generation=1;
- s.config=(panel_config_t){1,4800,0,PANEL_PROFILE_6KU};value(0x42,5);value(0x150,4);value(0x2a1,5000);
+ s.config=(panel_config_t){.address=1,.baud=4800,.parity=0,.profile_override=PANEL_PROFILE_6KU};value(0x42,5);value(0x150,4);value(0x2a1,5000);
  panel_ui_init(u);u->page=PANEL_PAGE_SETTINGS;u->selected=1;
 }
 static bool press(panel_ui_t *u,uint8_t key){return panel_ui_key(u,key,&s,&c);}
@@ -76,7 +76,7 @@ int main(void){
  assert(strstr(view.subtitle,"部分"));
  s.now_ms+=PANEL_FRESH_MS+1;value(0x48,1);
  panel_ui_view(&u,&s,&view);
- assert(view.alert && strstr(view.rows[2],"W01 ") && strstr(view.rows[3],"历史 F01"));
+ assert(view.alert && strstr(view.rows[2],"W01 ") && strstr(view.rows[3],"上次 F01"));
  assert(!strcmp(view.rows[0],"当前 1  /  上次 1"));
  s.now_ms+=PANEL_FRESH_MS+1;panel_ui_view(&u,&s,&view);
  assert(!view.alert && !strcmp(view.rows[0],"当前待确认  /  上次 2"));

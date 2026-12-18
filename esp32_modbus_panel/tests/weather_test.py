@@ -1,4 +1,4 @@
-"""Exercise the device-owned forecast, geolocation and city-selection path."""
+"""Exercise the device-owned forecast with automatic IP location only."""
 from pathlib import Path
 import re
 import subprocess
@@ -6,8 +6,11 @@ import sys
 
 root=Path(__file__).resolve().parents[1]
 source=re.sub(r'^#include .*\n','',(root/'full/panel_weather.c').read_text(encoding='utf-8-sig'),flags=re.M)
+assert not any(token in source for token in ('search_cities', 'panel_weather_search', 'saved_city', 'nvs_get_blob', 'weather_city_url'))
 app_source=(root/'full/app_main.c').read_text(encoding='utf-8')
-indicator_tick=app_source[app_source.index('static void indicators_tick(void)'):
+indicator_tick=app_source[app_source.index('static atomic_bool s_wifi_configured;'):
+                          app_source.index('static TaskHandle_t s_main_loop_handle;')]
+indicator_tick+=app_source[app_source.index('static void indicators_tick(void)'):
                           app_source.index('static uint32_t now_ms(void)')]
 sdk=Path('D:/.espressif/v5.5.4/esp-idf/components/json/cJSON')
 test=r'''
@@ -31,7 +34,6 @@ test=r'''
 #define ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT 0x8006
 #define ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED 0x801a
 #define MBEDTLS_ERR_SSL_TIMEOUT -0x6800
-#define NVS_READWRITE 1
 #define MALLOC_CAP_INTERNAL 1
 #define MALLOC_CAP_8BIT 2
 #define pdMS_TO_TICKS(x) (x)
@@ -41,7 +43,7 @@ test=r'''
 #define HTTP_EVENT_ON_CONNECTED 2
 #define ESP_LOGW(tag,...) ((void)(tag),(void)snprintf((char[128]){0},128,__VA_ARGS__))
 #define ESP_LOGI ESP_LOGW
-typedef int esp_err_t,StaticSemaphore_t,nvs_handle_t;
+typedef int esp_err_t,StaticSemaphore_t;
 typedef int *SemaphoreHandle_t;
 typedef struct {int event_id,data_len;void *data,*user_data;} esp_http_client_event_t;
 typedef struct {
@@ -52,7 +54,7 @@ typedef struct {
 typedef void *esp_http_client_handle_t;
 static uint32_t ms=1000;
 static const time_t day=1793923200;
-static bool wifi,cloud,admin,ble,handshake,timeout,oversized,invalid_daily,save_error;
+static bool wifi,cloud,admin,ble,handshake,timeout,oversized,invalid_daily;
 static bool resident,paused,pause_blocked,geo_timeout,deny_next_lock,reject_lock_after_pause;
 static bool ble_ready,ble_paused,ble_pause_fails;
 static unsigned ble_pauses,ble_resumes,ble_resume_failures;
@@ -61,14 +63,13 @@ static unsigned ble_reserve_bytes;
 static bool reserve_fails,fragmented_ble_heap;
 static unsigned released_free=45728,released_block=18432,resume_failures;
 static const char *expected_latitude="latitude=31.200000";
-static unsigned free_heap=45728, largest_block=18432, pauses,resumes,geo_calls,forecast_calls,search_calls,tasks;
+static unsigned free_heap=45728, largest_block=18432, pauses,resumes,geo_calls,forecast_calls,tasks;
 static void (*task_fn)(void *);static void *task_arg;
 static esp_http_client_config_t http;
 static bool http_live;
 static bool http_init_error,malformed;
 static int http_status=200;
 static int tls_error,tls_code,socket_error;
-static char blob[128];static size_t blob_len;
 static int64_t esp_timer_get_time(void){return (int64_t)ms*1000;}
 static time_t test_time(time_t *out){if(out)*out=day+40000;return day+40000;}
 #define time test_time
@@ -104,6 +105,7 @@ static bool mqtt_resume_after_local(void){
  paused=false;cloud=true;resident=true;return true;
 }
 static unsigned heap_caps_get_free_size(int caps){(void)caps;return ble_paused?82212-ble_reserve_bytes:paused&&!cloud?released_free:free_heap;}
+static unsigned heap_caps_get_minimum_free_size(int caps){return heap_caps_get_free_size(caps);}
 static unsigned heap_caps_get_largest_free_block(int caps){(void)caps;return ble_paused?(fragmented_ble_heap?7168:ble_reserve?14336:22528):paused&&!cloud?released_block:largest_block;}
 static inline void *heap_caps_malloc(size_t size,int caps){
  assert(caps==3&&ble_paused&&!ble_reserve&&size==8192);
@@ -126,16 +128,6 @@ static int xTaskCreate(void (*f)(void *),const char *name,unsigned stack,void *a
  task_fn=f;task_arg=arg;tasks++;return pdPASS;
 }
 static void vTaskDelete(void *task){assert(!task);}
-static int nvs_open(const char *name,int mode,nvs_handle_t *handle){assert(!strcmp(name,"panel_weather")&&mode==1);*handle=1;return ESP_OK;}
-static int nvs_get_blob(nvs_handle_t h,const char *key,void *out,size_t *size){
- assert(h==1&&!strcmp(key,"city"));if(!blob_len||*size<blob_len)return ESP_FAIL;
- memcpy(out,blob,blob_len);*size=blob_len;return ESP_OK;
-}
-static int nvs_set_blob(nvs_handle_t h,const char *key,const void *data,size_t size){
- assert(h==1&&!strcmp(key,"city")&&size<=sizeof(blob));if(save_error)return ESP_FAIL;
- memcpy(blob,data,size);blob_len=size;return ESP_OK;
-}
-static int nvs_commit(nvs_handle_t h){assert(h==1);return ESP_OK;}
 static int esp_crt_bundle_attach(void *cfg){(void)cfg;return 0;}
 static esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t *config){
  assert(!http_live);if(http_init_error)return NULL;http_live=true;
@@ -153,13 +145,10 @@ static cJSON *parse_after_http_cleanup(const char *body,size_t length,const char
 }
 #define cJSON_ParseWithLengthOpts parse_after_http_cleanup
 static int esp_http_client_perform(esp_http_client_handle_t h){
- assert(h==&http && wifi && admin);
+ assert(h==&http && wifi && admin && !strstr(http.url,"/search"));
  char body[600];
  if(strstr(http.url,"ipwho.is")){
   geo_calls++;if(geo_timeout)return ESP_ERR_HTTP_CONNECT;strcpy(body,"{\"success\":true,\"city\":\"Shanghai\",\"latitude\":31.2,\"longitude\":121.4}");
- }else if(strstr(http.url,"/search")){
-  search_calls++;assert(strstr(http.url,"name=Bei%20Jing"));
-  strcpy(body,"{\"results\":[{\"name\":\"Beijing\",\"country_code\":\"CN\",\"latitude\":39.9,\"longitude\":116.4}]}");
  }else{
   forecast_calls++;
   assert(strstr(http.url,"forecast_days=7")&&strstr(http.url,"timeformat=unixtime"));
@@ -214,9 +203,13 @@ static void retry_after(unsigned delay){
  assert(tasks==before+1&&!http_live);
 }
 #define WIFI_DEFAULT_SSID ""
+#define TAG "app"
+static unsigned wifi_sta_get_last_disconnect_reason(void){return 0;}
 static atomic_bool s_prov_busy;
 static panel_led_network_t observed_network;
-static bool storage_has_wifi_config(void){return true;}
+static unsigned config_reads,rssi_reads;
+static bool storage_has_wifi_config(void){config_reads++;return true;}
+static int wifi_sta_get_rssi(void){rssi_reads++;return -64;}
 static bool ble_prov_is_suspended(void){return ble_paused;}
 static bool mqtt_is_paused_for_local(void){return paused;}
 static bool full_alarm_needs_attention(void){return false;}
@@ -224,6 +217,12 @@ static void full_indicators_tick(const panel_led_network_t *net){observed_networ
 INDICATOR_TICK
 
 static void weather_net_indicator(void){
+ panel_network_sample(0,false);assert(panel_wifi_configured() && !panel_wifi_cached_rssi(0));
+ for(unsigned i=0;i<1000;i++)panel_network_sample(i,true);
+ assert(config_reads==2 && rssi_reads==1 && panel_wifi_cached_rssi(999)==-64);
+ assert(panel_wifi_cached_rssi(3000)==0);
+ panel_network_sample(UINT32_MAX-100U,true);assert(panel_wifi_cached_rssi(500)==-64);
+ panel_network_sample(510,false);assert(!panel_wifi_cached_rssi(510));
  ms=1000;wifi=true;cloud=true;paused=false;indicators_tick();
  assert(observed_network.cloud && !observed_network.reconnecting);
  cloud=false;paused=true;atomic_store(&network_owned,true);indicators_tick();
@@ -250,18 +249,17 @@ int main(void){
  timeout=true;cloud=true;panel_weather_refresh();panel_weather_process(false);execute();
  assert(!pauses&&!resumes&&cloud);
  assert(panel_weather_snapshot(&out)&&out.stale&&out.state==PANEL_WEATHER_TIMEOUT&&out.days==7);
- assert(panel_weather_search("Bei Jing"));panel_weather_process(false);execute();
- char city[32];assert(search_calls==1&&panel_weather_city(0,city,sizeof(city))&&!strcmp(city,"Beijing, CN"));
- save_error=true;assert(!panel_weather_set_city(0));save_error=false;assert(panel_weather_set_city(0));
- expected_latitude="latitude=39.900000";
- timeout=false;panel_weather_process(false);execute();
- assert(panel_weather_snapshot(&out)&&out.valid&&out.configured_city&&!strcmp(out.city,"Beijing")&&geo_calls==1);
- mutex=NULL;panel_weather_init();assert(!strcmp(saved_city.city,"Beijing"));
+ timeout=false;panel_weather_refresh();panel_weather_process(false);execute();
+ assert(panel_weather_snapshot(&out)&&out.valid&&!out.stale&&!strcmp(out.city,"Shanghai")&&geo_calls==1);
  invalid_daily=true;panel_weather_refresh();panel_weather_process(false);execute();
  assert(panel_weather_snapshot(&out)&&out.valid&&out.stale&&out.state==PANEL_WEATHER_ERROR);
  /* Reproduce the field log after MQTT connects: free=16604, block=7680. */
  invalid_daily=false;free_heap=16604;largest_block=7680;
  unsigned before=tasks;
+ /* Scheduled weather must not evict an online MQTT client. */
+ ms=retry_ms;panel_weather_process(false);
+ assert(!panel_weather_network_busy()&&!pauses&&cloud&&tasks==before);
+ assert(!due(ms,retry_ms));
  panel_weather_refresh();ble=true;panel_weather_process(false);
  assert(!panel_weather_network_busy()&&!pauses&&cloud);
  ble=false;panel_weather_process(true);
@@ -304,17 +302,32 @@ int main(void){
  ms+=250;panel_weather_process(false);
  assert(!panel_weather_network_busy()&&!paused&&!admin&&cloud&&pauses==6&&resumes==7);
 
+ /* Once TLS is done, a failing MQTT restore yields to USB. Do not release
+  * someone else's OTA ownership or start a new network job while reserved. */
+ panel_weather_refresh();panel_weather_process(false);
+ ms+=250;panel_weather_process(false);assert(task_fn);
+ run=task_fn;task_fn=NULL;
+ ms+=500;panel_weather_process(true);assert(paused&&admin&&!resume_deferred);
+ run(task_arg);resume_failures=1;ms+=250;panel_weather_process(true);
+ assert(panel_weather_network_busy()&&paused&&!admin&&resume_deferred&&resumes==8);
+ ms+=1000;panel_weather_process(true);assert(!admin&&resumes==8);
+ admin=true;panel_weather_process(false);assert(admin&&resumes==8);
+ admin=false;panel_weather_process(false);
+ assert(!panel_weather_network_busy()&&!paused&&!admin&&cloud&&!resume_deferred&&resumes==9);
+ pauses--;resumes-=2;
+
  /* A geolocation connection timeout must also restore the cloud connection. */
  wifi=false;panel_weather_process(false);assert(panel_weather_snapshot(&out)&&out.stale&&out.state==PANEL_WEATHER_OFFLINE);
- assert(panel_weather_set_city(-1)&&!saved_city.city[0]);
- expected_latitude="latitude=31.200000";
  wifi=true;geo_timeout=true;tls_error=ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT;
- panel_weather_process(false);execute();
- assert(panel_weather_snapshot(&out)&&!out.valid&&out.state==PANEL_WEATHER_TIMEOUT);
+ /* Low heap defers the automatic request without interrupting the cloud.
+  * An explicit refresh can still retry IP location immediately. */
+ panel_weather_process(false);assert(!panel_weather_network_busy() && cloud && geo_calls==1);
+ panel_weather_refresh();panel_weather_process(false);execute();
+ assert(panel_weather_snapshot(&out)&&out.valid&&out.stale&&out.state==PANEL_WEATHER_TIMEOUT&&geo_calls==2);
  assert(!paused&&cloud&&pauses==7&&resumes==8);
  geo_timeout=false;tls_error=0;panel_weather_refresh();panel_weather_process(false);execute();
  assert(panel_weather_snapshot(&out)&&out.valid&&!out.stale&&out.state==PANEL_WEATHER_READY);
- assert(!paused&&cloud&&pauses==8&&resumes==9);
+ assert(!paused&&cloud&&pauses==8&&resumes==9&&geo_calls==3);
 
  /* Release a disconnected resident client before allocating weather TLS. */
  free_heap=45728;largest_block=18432;cloud=false;resident=true;
@@ -329,7 +342,8 @@ int main(void){
  assert(panel_weather_network_busy()&&paused&&admin&&!cloud);
  ms+=250;panel_weather_process(false);
  assert(!panel_weather_network_busy()&&!paused&&!admin&&cloud&&tasks==before);
- /* Consecutive automatic failures must leave MQTT online for longer intervals. */
+ /* With enough heap, automatic failures back off while MQTT stays online. */
+ free_heap=45728;largest_block=18432;
  timeout=true;panel_weather_refresh();panel_weather_process(false);execute();
  const unsigned delays[]={60000,120000,240000,480000,900000,900000};
  for(unsigned i=0;i<sizeof(delays)/sizeof(delays[0]);i++)retry_after(delays[i]);
@@ -371,6 +385,7 @@ int main(void){
  }
  tls_error=0;tls_code=0;socket_error=0;
  /* Admission failures back off too, without starting a TLS worker. */
+ free_heap=16604;largest_block=7680;
  released_free=16604;released_block=7680;before=tasks;
  panel_weather_refresh();panel_weather_process(false);
  ms+=1500;panel_weather_process(false);ms+=250;panel_weather_process(false);
@@ -378,6 +393,8 @@ int main(void){
   unsigned pause_count=pauses;
   ms+=delay-251;panel_weather_process(false);
   assert(!panel_weather_network_busy()&&cloud&&pauses==pause_count&&tasks==before);
+  /* Exercise the retry path with a resident but disconnected client. */
+  cloud=false;resident=true;
   ms++;panel_weather_process(false);assert(panel_weather_network_busy());
   if(delay==120000){released_free=45728;released_block=18432;execute();}
   else{ms+=1500;panel_weather_process(false);ms+=250;panel_weather_process(false);}
@@ -442,7 +459,7 @@ int main(void){
  puts("PASS weather cleanup: 82212/22528 field heap, protected profile-sized BLE block, reservation failure, bounded restore retries, MQTT return and deferred BLE recovery");
  puts("PASS weather resource use: TLS freed before JSON parse, capped automatic backoff, manual refresh, success/reconnect reset and clock wrap");
  puts("PASS weather memory recovery: field heap values, BLE/OTA exclusion, request failures, pause rollback, lock contention and MQTT recreation retry");
- puts("PASS weather: direct HTTPS without MQTT, automatic IP, city search and persistence, seven-day parsing, stale fallback and serialized network recovery");
+ puts("PASS weather: direct HTTPS without MQTT, automatic IP on reconnect, no city search or saved override, seven-day parsing, stale fallback and serialized network recovery");
 }
 '''.replace('SOURCE',source).replace('INDICATOR_TICK',indicator_tick)
 folder=root/'tmp/weather'

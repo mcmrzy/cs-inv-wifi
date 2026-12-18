@@ -173,12 +173,35 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                 s_disconnect_count=0;
                 break;
             }
-            if (s_disconnect_count >= WIFI_RESET_AFTER_FAILS) {
+            bool reset_driver=s_disconnect_count>=WIFI_RESET_AFTER_FAILS;
+#ifdef PANEL_FULL_DIRECT
+            /* Restarting the radio cannot resolve association or authentication failures. */
+            switch(evt->reason){
+            case WIFI_REASON_AUTH_EXPIRE:
+            case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+            case WIFI_REASON_ASSOC_FAIL:
+            case WIFI_REASON_CONNECTION_FAIL:
+                reset_driver=false;
+                break;
+            default:
+                break;
+            }
+#endif
+            if (reset_driver) {
                 ESP_LOGW(TAG, "Too many disconnects, resetting WiFi");
-                esp_wifi_stop();
+                esp_err_t ret=esp_wifi_stop();
+                if(ret!=ESP_OK){
+                    ESP_LOGW(TAG,"WiFi stop for restart failed: %s",esp_err_to_name(ret));
+                    s_disconnect_count=0;
+                    wifi_connect_if_needed();
+                    break;
+                }
                 atomic_store(&s_driver_started,false);
-                esp_err_t ret=esp_wifi_start();
-                if(ret!=ESP_OK)ESP_LOGW(TAG,"WiFi restart failed: %s",esp_err_to_name(ret));
+                ret=esp_wifi_start();
+                if(ret!=ESP_OK){
+                    atomic_store(&s_restart_needed,true);
+                    ESP_LOGW(TAG,"WiFi restart failed: %s",esp_err_to_name(ret));
+                }
                 s_disconnect_count = 0;
                 return;    /* STA_START reconnects the current configured AP. */
             }
@@ -350,6 +373,22 @@ bool wifi_sta_connect(const char *ssid, const char *pass)
     }
     return true;
 }
+
+#ifdef PANEL_FULL_DIRECT
+void wifi_sta_poll_recovery(void)
+{
+    if(!atomic_load(&s_connect_requested))return;
+    if(atomic_exchange(&s_restart_needed,false)){
+        esp_err_t ret=esp_wifi_start();
+        if(ret!=ESP_OK){
+            atomic_store(&s_restart_needed,true);
+            ESP_LOGW(TAG,"WiFi recovery start failed: %s",esp_err_to_name(ret));
+        }
+        return;
+    }
+    if(!wifi_sta_is_connected())wifi_connect_if_needed();
+}
+#endif
 
 bool wifi_sta_is_connected(void)
 {

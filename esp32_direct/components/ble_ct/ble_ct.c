@@ -82,14 +82,15 @@ static int info_access_cb(uint16_t conn_handle, uint16_t attr_handle,
         "\"device_sn\":\"%s\",\"proto_version\":2,\"model\":\"CS-L10-6K2\","
         "\"firmware_version\":\"%s\","
         "\"capabilities\":[\"info\",\"telemetry\",\"control\",\"ota\",\"ota_binary_v1\","
-        "\"framing_v1\",\"direct_control_v1\"],"
+        "\"framing_v1\",\"direct_control_v1\"%s],"
         "\"supported_upgrade_modules\":[\"communication_module\","
         "\"dsp_controller\",\"bms\"],"
         "\"max_message_bytes\":512,"
         /* bound: 2026-09-22 起设备端不再有绑定/鉴权协议(App 侧 checkPin 已无调用点),
          * 这里恒为 true —— "无绑定限制"。字段保留是为了不动 App 的 INFO(§8)契约。 */
         "\"bound\":true,\"production_approved\":false}}",
-        s_session_id, s_device_sn, s_fw_version);
+        s_session_id, s_device_sn, s_fw_version,
+        ble_prov_system_pairing_enabled() ? ",\"system_pin_pairing_v1\"" : "");
     if (n <= 0 || n >= (int)sizeof(buf)) return BLE_ATT_ERR_UNLIKELY;
     return os_mbuf_append(ctxt->om, buf, (uint16_t)n) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
@@ -99,6 +100,8 @@ static int ct_gatt_access_cb(uint16_t conn_handle, uint16_t attr_handle,
                               struct ble_gatt_access_ctxt *ctxt, void *arg) {
     if (attr_handle == s_info_handle)
         return info_access_cb(conn_handle, attr_handle, ctxt, arg);
+    int security = ble_prov_require_authorized(conn_handle);
+    if (security) return security;
     if (attr_handle == s_cmd_handle)
         return ble_ct_cmd_access_cb(conn_handle, attr_handle, ctxt, arg);
     if (attr_handle == s_telemetry_handle)
@@ -219,25 +222,25 @@ int ble_ct_on_gap_event(struct ble_gap_event *event, void *arg) {
         ESP_LOGI(TAG, "MTU: %d", event->mtu.value);
         break;
 
-    case BLE_GAP_EVENT_REPEAT_PAIRING:
-        /* 已绑定设备再次请求配对（例如手机端取消配对后重配，
-         * 或换手机绑定）。必须删除旧绑定记录再返回 RETRY，
-         * 否则 NimBLE 会静默忽略配对请求，表现为"一直配对不上"。
-         * 参考官方 bleprph 示例。 */
-        ESP_LOGW(TAG, "Repeat pairing request; wiping old bond and retrying");
-        {
-            struct ble_gap_conn_desc desc;
-            int rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
-            if (rc == 0) {
-                rc = ble_store_util_delete_peer(&desc.peer_id_addr);
-                if (rc != 0) {
-                    ESP_LOGE(TAG, "delete old bond failed rc=%d", rc);
-                }
-            } else {
-                ESP_LOGE(TAG, "conn_find failed rc=%d", rc);
-            }
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        if (ble_prov_system_pairing_enabled() &&
+            (!event->repeat_pairing.new_sc || !event->repeat_pairing.new_authenticated ||
+             !event->repeat_pairing.new_bonding || event->repeat_pairing.new_key_size != 16))
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        struct ble_gap_conn_desc desc;
+        int rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Repeat pairing connection lookup failed rc=%d", rc);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
         }
+        rc = ble_store_util_delete_peer(&desc.peer_id_addr);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "Repeat pairing bond removal failed rc=%d", rc);
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
+        ESP_LOGI(TAG, "Repeat pairing: old bond removed");
         return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
 
     default:
         break;

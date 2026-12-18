@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include "panel_usb_service.h"
+#include "panel_weather.h"
 #include "factory_wire.h"
 #include "factory_identity.h"
 #include "factory_json.h"
@@ -7,8 +8,13 @@
 #include "panel_bus.h"
 #include "panel_catalog.h"
 #include "panel_control.h"
+#include "panel_preferences.h"
+#include "panel_indicators_hw.h"
+#include "full_ui_bridge.h"
 #include "direct_link.h"
 #include "ota_service.h"
+#include "cloud_binding.h"
+#include "nvs_storage.h"
 #include "config.h"
 #include "mqtt_handler.h"
 #include "cmd_handler.h"
@@ -19,11 +25,13 @@
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_app_desc.h"
 #include "esp_flash.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "cJSON.h"
+#include "mbedtls/platform_util.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdatomic.h>
@@ -31,16 +39,30 @@
 #include <string.h>
 static atomic_bool usb_started;
 static atomic_uint usb_tick;
+static atomic_uint last_factory_ms;
+bool panel_usb_service_recent(void){
+ uint32_t last=atomic_load(&last_factory_ms);
+ uint32_t now=(uint32_t)(esp_timer_get_time()/1000);
+ return atomic_load(&usb_started) && ((last && now-last<30000U) ||
+        (!last && now<90000U && usb_serial_jtag_is_connected()));
+}
+static uint32_t boot_session;
 static factory_parser_t *parser;
 /* Requests borrow the parser bytes. Process them synchronously before encoding
  * the reply into the same buffer, avoiding a second resident 4KB payload. */
 static factory_frame_view_t request;
 static admin_sn_input_t admin_input;
-#define PC_RX_BYTES 24U
-#define PC_TX_BYTES 1400U
-static uint8_t pc_rx[PC_RX_BYTES],pc_tx[PC_TX_BYTES];
-static size_t pc_used;
-static bool pc_reply;
+#define PANEL_BATCH_COMMAND 21U
+#define PANEL_BATCH_V2_COMMAND 22U
+#define PANEL_RUNTIME_CONFIG_V3_COMMAND 23U
+#define PANEL_USB_CONFIG_COMMAND 24U
+#define PANEL_USB_SN_CORRECTION_COMMAND 25U
+#define PANEL_BATCH_HEADER 23U /* MAC (6), profile (1), SN (16) */
+#define PANEL_BATCH_PASSWORD_MAX 64U
+#define PANEL_BATCH_OPTIONS_MAX 1024U
+#ifdef ESP_PLATFORM
+#include "panel_servers.h"
+#endif
 extern bool admin_sn_password_valid(const char *);
 static void factory_print_dsp_observation(void)
 {
@@ -132,6 +154,12 @@ static void serial_result(admin_sn_result_t result,const char *sn){
  }
  fflush(stdout);funlockfile(stdout);
 }
+static panel_profile_t live_inverter_profile(const panel_snapshot_t *snapshot)
+{
+ return panel_online(snapshot) && panel_fresh(snapshot,0x38) && panel_fresh(snapshot,0x39)
+     ? (panel_profile_t)snapshot->auto_profile : PANEL_PROFILE_UNKNOWN;
+}
+
 static void inspect_inverter(cJSON *obj){
  panel_snapshot_t snapshot;
  if(!panel_bus_snapshot(&snapshot))return;
@@ -141,14 +169,30 @@ static void inspect_inverter(cJSON *obj){
  cJSON_AddBoolToObject(data,"automatic",snapshot.config.profile_override==PANEL_PROFILE_UNKNOWN);
  cJSON_AddStringToObject(data,"active_model",panel_profile_name(panel_effective_profile(&snapshot)));
  cJSON_AddStringToObject(data,"candidate",panel_profile_name(snapshot.detected_profile));
+ cJSON_AddNumberToObject(data,"configured_profile",snapshot.config.profile_override);
+ cJSON_AddNumberToObject(data,"live_profile",live_inverter_profile(&snapshot));
  cJSON_AddNumberToObject(data,"address",snapshot.config.address);
  cJSON_AddNumberToObject(data,"baud",snapshot.config.baud);
  cJSON_AddNumberToObject(data,"parity",snapshot.config.parity);
+ cJSON_AddNumberToObject(data,"wiring",snapshot.config.wiring);
+ cJSON_AddNumberToObject(data,"polls",snapshot.polls);
  cJSON_AddNumberToObject(data,"read_errors",snapshot.errors);
+ cJSON_AddNumberToObject(data,"crc",snapshot.uart_diagnostics.crc);
+ cJSON_AddNumberToObject(data,"nak",snapshot.uart_diagnostics.nak);
+ cJSON_AddNumberToObject(data,"no_rx",snapshot.uart_diagnostics.no_rx);
  uint16_t raw;
  if(panel_fresh(&snapshot,0x38) && panel_value(&snapshot,0x38,&raw))cJSON_AddNumberToObject(data,"id38",raw);
  if(panel_fresh(&snapshot,0x39) && panel_value(&snapshot,0x39,&raw))cJSON_AddNumberToObject(data,"id39",raw);
 }
+static void inspect_preferences(cJSON *obj){
+ panel_preferences_t preferences;
+ if(panel_preferences_get(&preferences)){
+  cJSON_AddNumberToObject(obj,"led_brightness",(preferences.feedback.led_brightness*100U+127U)/255U);
+  cJSON_AddNumberToObject(obj,"display_brightness",preferences.display.brightness);
+  cJSON_AddNumberToObject(obj,"display_timeout",preferences.blank?preferences.display.timeout_index:0);
+ }
+}
+
 static void inspect(cJSON *obj){
  uint8_t mac[6]={0};esp_read_mac(mac,ESP_MAC_WIFI_STA);char text[18];snprintf(text,sizeof(text),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
  cJSON_AddStringToObject(obj,"mac",text);cJSON_AddStringToObject(obj,"firmware",esp_app_get_description()->version);
@@ -156,6 +200,28 @@ static void inspect(cJSON *obj){
  uint32_t flash_size=0;esp_err_t err=esp_flash_get_size(NULL,&flash_size);cJSON_AddNumberToObject(obj,"flash_bytes",err==ESP_OK?flash_size:0);
  cJSON_AddNumberToObject(obj,"heap",esp_get_free_heap_size());cJSON_AddNumberToObject(obj,"reset_reason",esp_reset_reason());
  cJSON_AddBoolToObject(obj,"factory_write_enabled",false);
+ cJSON_AddBoolToObject(obj,"panel_batch_v1",true);
+ cJSON_AddBoolToObject(obj,"panel_batch_v2",true);
+ cJSON_AddBoolToObject(obj,"panel_runtime_config_v3",true);
+ cJSON_AddBoolToObject(obj,"panel_usb_config_v1",true);
+ cJSON_AddBoolToObject(obj,"panel_usb_sn_correction_v1",true);
+#ifdef ESP_PLATFORM
+ panel_servers_t servers;
+ if(panel_servers_read(&servers)){
+  cJSON_AddBoolToObject(obj,"panel_server_config_v1",true);
+  cJSON *settings=cJSON_AddObjectToObject(obj,"server_settings");
+  if(settings){
+   cJSON_AddStringToObject(settings,"mqtt_host",servers.mqtt_host);
+   cJSON_AddNumberToObject(settings,"mqtt_port",servers.mqtt_port);
+   cJSON_AddStringToObject(settings,"weather_forecast_url",servers.weather_forecast_url);
+   cJSON_AddStringToObject(settings,"weather_city_url",servers.weather_city_url);
+   cJSON_AddStringToObject(settings,"weather_location_url",servers.weather_location_url);
+   cJSON_AddStringToObject(settings,"ota_origin",servers.ota_origin);
+  }
+ }
+#endif
+ inspect_preferences(obj);
+ cJSON_AddNumberToObject(obj,"boot_session",boot_session);
  cJSON_AddBoolToObject(obj,"diagnostics_enabled",false);
  cJSON_AddNumberToObject(obj,"factory_api",3);
  cJSON_AddNumberToObject(obj,"identity_schema",FACTORY_RECORD_SCHEMA);
@@ -169,10 +235,22 @@ static void inspect(cJSON *obj){
  cJSON_AddStringToObject(obj,"firmware_profile",direct_ota_profile_name(direct_firmware_metadata()[6]));
  char app_hash[65];const uint8_t *hash=esp_app_get_description()->app_elf_sha256;for(unsigned i=0;i<32;i++)snprintf(app_hash+2*i,3,"%02x",hash[i]);
  cJSON_AddStringToObject(obj,"elf_sha256",app_hash);
- factory_record_t r;factory_result_t res=factory_identity_read(&r);cJSON_AddStringToObject(obj,"identity_status",factory_result_name(res));
+ factory_record_t r;factory_result_t res=factory_identity_read(&r);
+ factory_panel_identity_t panel={0};
+ factory_result_t panel_status=factory_identity_panel_read(&panel,true);
+ cJSON_AddStringToObject(obj,"identity_status",factory_result_name(panel.compact?panel_status:res));
  bool pending=res==FACTORY_OK && (strcmp(r.sn,g_device_sn) || r.generation!=factory_identity_runtime_generation());
  char saved_sn[17]={0};
- if(factory_identity_admin_sn(saved_sn,sizeof(saved_sn)) && strcmp(saved_sn,g_device_sn))pending=true;
+ if(panel_status==FACTORY_OK && panel.compact){
+  pending=panel.pending_reboot || strcmp(panel.sn,g_device_sn);
+  cJSON_AddStringToObject(obj,"saved_sn",panel.sn);
+  cJSON_AddBoolToObject(obj,"identity_locked",panel.locked);
+ }else if(factory_identity_admin_sn(saved_sn,sizeof(saved_sn))){
+  if(strcmp(saved_sn,g_device_sn))pending=true;
+  cJSON_AddStringToObject(obj,"saved_sn",saved_sn);
+ }else if(res==FACTORY_OK)cJSON_AddStringToObject(obj,"saved_sn",r.sn);
+ if(panel_status==FACTORY_OK && panel.hardware[0] && strcmp(panel.hardware,"UNSET"))
+  cJSON_AddStringToObject(obj,"hardware_code",panel.hardware);
  cJSON_AddBoolToObject(obj,"identity_pending_reboot",pending);
  if(res==FACTORY_OK){cJSON *id=cJSON_AddObjectToObject(obj,"identity");if(!factory_record_json(id,&r))cJSON_DeleteItemFromObject(obj,"identity");}
 }
@@ -185,217 +263,8 @@ static void diagnostics(cJSON *obj){
  if(bms_ok){cJSON *b=cJSON_AddObjectToObject(obj,"bms");cJSON_AddNumberToObject(b,"voltage_v",bms.voltage_10mv/100.0);cJSON_AddNumberToObject(b,"current_a",bms.current_10ma/100.0);cJSON_AddNumberToObject(b,"soc",bms.soc_percent/(double)(bms.percent_divisor?bms.percent_divisor:1U));cJSON_AddNumberToObject(b,"age_ms",age);}
  cJSON_AddStringToObject(obj,"calibration_write","UNSUPPORTED_NO_CONFIRMED_TARGET_PROTOCOL");
 }
-/* User USB requests share the panel's Modbus owner, settings guards and receipts. */
-static bool cdc_current(const panel_snapshot_t *s,uint16_t address,uint16_t *value){
- const panel_setting_t *setting=panel_setting_find(address);
- uint16_t reg=panel_setting_current_address(s,setting),raw;
- if(reg!=0xffff && panel_fresh(s,reg) && panel_value(s,reg,&raw) &&
-    panel_setting_decode_current(s,address,raw,value))return true;
- const panel_setting_read_t *read=panel_setting_read_find(s,address);
- if(!read || !read->independent || read->state!=PANEL_SETTING_VALUE ||
-    s->now_ms-read->stamp>PANEL_FRESH_MS)return false;
- *value=read->value;return true;
-}
-static void cdc_metric(cJSON *obj,const panel_snapshot_t *s,const char *name,
-                       uint16_t reg,double scale,bool signed_value){
- uint16_t raw;
- if(panel_fresh(s,reg) && panel_value(s,reg,&raw))
-  cJSON_AddNumberToObject(obj,name,(signed_value?(int16_t)raw:(int32_t)raw)/scale);
-}
-
-/* USB settings keep the same permissions and independent readback as the panel. */
-static bool cdc_profile_confirmed(const panel_snapshot_t *s){
- panel_profile_t profile=panel_effective_profile(s);
- if(!panel_profile_supported(profile))return false;
- return s->detected_profile==PANEL_PROFILE_UNKNOWN ||
-  !panel_fresh(s,0x38) || !panel_fresh(s,0x39) ||
-  panel_profile_same_family(profile,s->detected_profile);
-}
-
-static bool cdc_setting_supported(const panel_snapshot_t *s,uint16_t address){
- if(!cdc_profile_confirmed(s))return false;
- panel_profile_t profile=panel_effective_profile(s);
- if(address==0x4115 && profile!=PANEL_PROFILE_3KU)return false;
- if(address==0x4110 && profile!=PANEL_PROFILE_6KU_PARALLEL && profile!=PANEL_PROFILE_12KU)
-  return false;
- return address!=0x4123 && panel_setting_current_address(s,panel_setting_find(address))!=0xffff;
-}
-
-static bool cdc_setting_allowed(const panel_snapshot_t *s,uint16_t address,uint16_t value){
- if(address==0x4104 && panel_is_3ku(s) && value==3)return false;
- /* The corresponding readback is only defined in whole hours. */
- if((address==0x4114 || address==0x4115 ||
-     (address==0x4119 && !panel_is_3ku(s))) && value%60U)return false;
- if(address==0x4119 && panel_is_3ku(s) && value!=0xfff1 && value!=0xfff2)return false;
- return panel_setting_allowed(s,address,value);
-}
-
-static const char hex_digits[]="0123456789abcdef";
-
-static void cdc_available_settings(cJSON *obj,const panel_snapshot_t *s){
- char registers[4U*64U+1U];
- unsigned count=0;
- for(size_t i=0;i<panel_setting_count() && count<64U;i++){
-  uint16_t reg=panel_setting(i)->address;
-  if(!cdc_setting_supported(s,reg))continue;
-  for(unsigned shift=0;shift<4;shift++)
-   registers[count*4U+shift]=hex_digits[(reg>>(12U-4U*shift))&0xfU];
-  count++;
- }
- registers[count*4U]=0;
- cJSON_AddStringToObject(obj,"settings_registers",registers);
-}
-
-static void cdc_setting_options(cJSON *obj,const panel_snapshot_t *s,uint16_t address){
- /* Emit a compact bitmap. Enumerate using the panel's model-aware value rules. */
- char options[226+1]={0};
- unsigned length=0;
- uint16_t value=UINT16_MAX;
- while(panel_setting_step(s,address,value,1,&value)){
-  if(!cdc_setting_allowed(s,address,value))continue;
-  if(value==0xfff1){cJSON_AddBoolToObject(obj,"option_off",true);continue;}
-  if(value==0xfff2){cJSON_AddBoolToObject(obj,"option_unlimited",true);continue;}
-  if(value>900)continue;
-  options[value/4U]|=1U<<(value%4U);
-  length=value/4U+1U;
- }
- for(unsigned i=0;i<length;i++)options[i]=hex_digits[(unsigned)options[i]];
- cJSON_AddStringToObject(obj,"option_bits",options);
-}
-
-static uint8_t cdc_power_options(const panel_snapshot_t *s,int *output){
- *output=panel_power_output_state(s);
- if(*output<0 || s->command_busy || s->scanning ||
-    !cdc_profile_confirmed(s) ||
-    panel_setting_access(s,0x4123)!=PANEL_ACCESS_EDITABLE)return 0;
- uint16_t action=*output?2U:1U;
- return panel_setting_allowed(s,0x4123,action)?action:0;
-}
-
-static uint32_t cdc_u32(const uint8_t *p){
- return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
-}
-
-static const char *cdc_submit(cJSON *obj,const panel_snapshot_t *s,uint16_t address,uint16_t value){
- if(ota_service_is_busy())return "BUSY";
- uint32_t sequence;
- panel_command_t command={.type=PANEL_CMD_WRITE,.address=address,.value=value,
-   .require_opposite_output=address==0x4123};
- if(!panel_bus_submit_in_context(&command,s->context_generation,&sequence))return "BUSY";
- cJSON_AddNumberToObject(obj,"sequence",sequence);
- return "OK";
-}
-
-static const char *panel_cdc(cJSON *obj){
- const uint8_t *p=request.payload;
- panel_snapshot_t s;
- if(!panel_bus_snapshot(&s))return "NOT_READY";
- cJSON_AddNumberToObject(obj,"context",s.context_generation);
- switch(request.command){
- case 16:{
-  if(request.length)return "INVALID_ARGUMENT";
-  cJSON_AddStringToObject(obj,"product","CS-MB-PANEL");
-  cJSON_AddStringToObject(obj,"firmware",esp_app_get_description()->version);
-  cJSON_AddStringToObject(obj,"model",panel_profile_name(panel_effective_profile(&s)));
-  cJSON_AddStringToObject(obj,"candidate",panel_profile_name(s.detected_profile));
-  cJSON_AddBoolToObject(obj,"online",panel_online(&s));
-  cJSON_AddNumberToObject(obj,"station",s.config.address);
-  cJSON_AddNumberToObject(obj,"baud",s.config.baud);
-  cJSON_AddNumberToObject(obj,"parity",s.config.parity);
-  cJSON_AddNumberToObject(obj,"errors",s.errors);
-  cJSON_AddNumberToObject(obj,"settings_api",3);
-  cdc_available_settings(obj,&s);
-  int power_output;
-  uint8_t power_options=cdc_power_options(&s,&power_output);
-  cJSON_AddNumberToObject(obj,"power_options",power_options);
-  if(power_output>=0)cJSON_AddNumberToObject(obj,"power_output",power_output);
-  cJSON_AddNumberToObject(obj,"uptime_s",s.now_ms/1000U);
-  cJSON_AddNumberToObject(obj,"reset_reason",esp_reset_reason());
-  static const struct {const char *name;uint16_t reg,scale;bool signed_value;} fields[]={
-   {"id38",0x38,1,0},{"id39",0x39,1,0},{"state",0x42,1,0},
-   {"grid_v",0x50,10,0},{"grid_a",0x51,100,1},{"grid_hz",0x52,100,0},
-   {"output_v",0x58,10,0},{"output_a",0x59,100,1},{"output_hz",0x5a,100,0},
-   {"output_w",0x5b,1,1},{"output_va",0x5c,1,0},{"output_pct",0x5d,10,0},
-   {"battery_v",0x80,10,0},{"battery_a",0x81,10,1},{"battery_pct",0x84,10,0},{"battery_w",0x85,1,1},
-   {"pv1_v",0x96,10,0},{"pv1_a",0x97,100,0},{"pv1_w",0x98,1,0},
-   {"pv2_v",0x99,10,0},{"pv2_a",0x9a,100,0},{"pv2_w",0x9b,1,0},
-   {"pv_day",0x9c,10,0},{"pv_total",0x9d,10,0},
-   {"fault_1",0x46,1,0},{"fault_2",0x47,1,0},{"warn_1",0x48,1,0},{"warn_2",0x49,1,0},
-  };
-  for(unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);i++){
-   if(panel_is_3ku(&s) && fields[i].reg>=0x99 && fields[i].reg<=0x9b)continue;
-   cdc_metric(obj,&s,fields[i].name,fields[i].reg,fields[i].scale,fields[i].signed_value);
-  }
-  cdc_metric(obj,&s,"inverter_c",0x331,panel_is_3ku(&s)?1:10,true);
-  bool fresh;int32_t grid;uint32_t pv;
-  if(panel_grid_watts(&s,&grid,&fresh) && fresh)cJSON_AddNumberToObject(obj,"grid_w",grid);
-  if(panel_pv_watts(&s,&pv,&fresh) && fresh)cJSON_AddNumberToObject(obj,"pv_w",pv);
-  return "OK";
- }
- case 19:{
-  if(request.length!=4)return "INVALID_ARGUMENT";
-  uint32_t sequence=cdc_u32(p);
-  const panel_result_t *r=panel_result_find(&s,sequence);
-  if(!r)return "PENDING";
-  cJSON_AddNumberToObject(obj,"state",r->state);
-  cJSON_AddNumberToObject(obj,"exception",r->exception);
-  if(r->readback_valid)cJSON_AddNumberToObject(obj,"value",r->readback_value);
-  return "OK";
- }
- case 20:{
-  if(request.length!=5 || (p[0]!=1 && p[0]!=2))return "INVALID_ARGUMENT";
-  if(cdc_u32(p+1)!=s.context_generation)return "CONTEXT_CHANGED";
-  if(!panel_online(&s))return "INVERTER_OFFLINE";
-  if(s.command_busy || s.scanning)return "BUSY";
-  int output;
-  if(cdc_power_options(&s,&output)!=p[0])return "POWER_STATE_CHANGED";
-  return cdc_submit(obj,&s,0x4123,p[0]);
- }
- default:break;
- }
- bool write=request.command==18;
- if(request.length!=(write?10:2))return "INVALID_ARGUMENT";
- uint16_t address=(uint16_t)(p[0]|p[1]<<8);
- if(!cdc_setting_supported(&s,address))return "SETTING_UNAVAILABLE";
- if(!panel_online(&s))return "INVERTER_OFFLINE";
- uint16_t current;
- if(!cdc_current(&s,address,&current)){
-  if(write)return "VALUE_CHANGED";
-  const panel_setting_read_t *read=panel_setting_read_find(&s,address);
-  if(read && s.now_ms-read->stamp<=PANEL_FRESH_MS && read->state!=PANEL_SETTING_UNREAD){
-   if(read->state==PANEL_SETTING_TIMEOUT)return "INVERTER_READ_TIMEOUT";
-   return "NO_READBACK";
-  }
-  panel_bus_request_ble_setting(address);
-  return "READING";
- }
- if(!write){
-  cJSON_AddNumberToObject(obj,"value",current);
-  bool editable=panel_profile_supported(panel_effective_profile(&s)) &&
-     panel_setting_access(&s,address)==PANEL_ACCESS_EDITABLE;
-  cJSON_AddBoolToObject(obj,"editable",editable);
-  char display[64];
-  panel_setting_format(&s,address,current,display,sizeof(display));
-  cJSON_AddStringToObject(obj,"display",display);
-  if(editable)cdc_setting_options(obj,&s,address);
-  else cJSON_AddStringToObject(obj,"restriction",panel_setting_restriction(&s,address));
-  return "OK";
- }
- uint16_t value=(uint16_t)(p[2]|p[3]<<8),expected=(uint16_t)(p[4]|p[5]<<8);
- uint32_t context=cdc_u32(p+6);
- if(context!=s.context_generation)return "CONTEXT_CHANGED";
- if(current!=expected)return "VALUE_CHANGED";
- if(!panel_profile_supported(panel_effective_profile(&s)) ||
-    !cdc_setting_allowed(&s,address,value))return "NOT_EDITABLE";
- if(current==value)return "UNCHANGED";
- return cdc_submit(obj,&s,address,value);
-}
-
-static bool cdc_request(void){
- return request.command>=16 && request.command<=20;
-}
-
-static void reply_json(const char *payload){
+/* Factory-only port. The normal USB interface is owned by the RTU bridge. */
+static bool reply_json(const char *payload){
  size_t length=strlen(payload);
  if(length>FACTORY_PAYLOAD_MAX){
   payload="{\"result\":\"RESPONSE_TOO_LARGE\"}";
@@ -403,8 +272,8 @@ static void reply_json(const char *payload){
  }
  factory_frame_view_t reply={.command=request.command|0x80,.id=request.id,
     .length=(uint16_t)length,.payload=(const uint8_t*)payload};
- uint8_t *buffer=pc_reply?pc_tx:parser->bytes;
- size_t capacity=pc_reply?sizeof(pc_tx):sizeof(parser->bytes);
+ uint8_t *buffer=parser->bytes;
+ size_t capacity=sizeof(parser->bytes);
  size_t bytes=factory_frame_view_encode(&reply,buffer,capacity);
  if(!bytes){
   static const uint8_t fallback[]="{\"result\":\"RESPONSE_TOO_LARGE\"}";
@@ -421,12 +290,344 @@ static void reply_json(const char *payload){
   sent+=(size_t)n;
  }
  funlockfile(stdout);
+ return bytes!=0 && sent==bytes;
+}
+
+static bool correction_sn_format(const char *sn)
+{
+ for(unsigned i=0;i<16;i++)if(!((sn[i]>='A' && sn[i]<='Z') || (sn[i]>='0' && sn[i]<='9')))return false;
+ return true;
+}
+
+static const char *correct_usb_sn(cJSON *obj,bool *restart)
+{
+ if(request.length!=38U)return "INVALID_ARGUMENT";
+ const uint8_t *payload=request.payload;
+ uint8_t mac[6];
+ if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK || memcmp(payload,mac,sizeof(mac)))return "MAC_MISMATCH";
+ char old_sn[17]={0},new_sn[17]={0};
+ memcpy(old_sn,payload+6,16);
+ memcpy(new_sn,payload+22,16);
+ if(!correction_sn_format(old_sn) || !correction_sn_format(new_sn) || !strcmp(old_sn,new_sn))return "INVALID_ARGUMENT";
+ static const char alphabet[]="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+ if(new_sn[15]!=alphabet[(direct_crc16((const uint8_t *)new_sn,15)&0xffU)%36U])return "INVALID_SN_CHECKSUM";
+ if(strcmp(g_device_sn,old_sn))return "OLD_SN_MISMATCH";
+ if(!ota_service_admin_begin())return "BUSY";
+ const cloud_binding_state_t cloud=cloud_binding_get();
+ if(cloud==CLOUD_BINDING_BOUND){ota_service_admin_end();return "CLOUD_BOUND";}
+ if(cloud==CLOUD_BINDING_UNKNOWN && (storage_has_wifi_config() || WIFI_DEFAULT_SSID[0] || mqtt_is_connected())){
+  ota_service_admin_end();return "CLOUD_STATUS_UNKNOWN";
+ }
+ char mac_text[18];
+ snprintf(mac_text,sizeof(mac_text),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+ if(!cJSON_AddStringToObject(obj,"mac",mac_text) || !cJSON_AddStringToObject(obj,"previous_sn",old_sn) ||
+    !cJSON_AddNumberToObject(obj,"boot_session",boot_session)){
+  ota_service_admin_end();return "BUSY";
+ }
+ bool pairing_exists=false;
+ factory_result_t result=factory_identity_panel_correct_sn(mac,old_sn,new_sn,&pairing_exists);
+ if(result!=FACTORY_OK){ota_service_admin_end();return pairing_exists?"PAIRING_CONFIGURED":factory_result_name(result);}
+ if(!cJSON_AddStringToObject(obj,"saved_sn",new_sn)){ota_service_admin_end();return "BUSY";}
+ *restart=true;
+ return "OK";
+}
+
+static const char *batch_write_config(panel_snapshot_t *snapshot,panel_config_t config)
+{
+ const panel_config_t old=snapshot->config;
+ if(config.profile_override==old.profile_override && config.address==old.address &&
+    config.baud==old.baud && config.parity==old.parity && config.wiring==old.wiring)return NULL;
+ panel_command_t command={.type=PANEL_CMD_CONFIG,.config=config};
+ uint32_t sequence;
+ if(!panel_bus_submit_in_context(&command,snapshot->context_generation,&sequence))return "PROFILE_BUSY_AFTER_SN";
+ int64_t deadline=esp_timer_get_time()+1500000;
+ do {
+  vTaskDelay(pdMS_TO_TICKS(20));
+  if(!panel_bus_snapshot(snapshot))continue;
+  const panel_result_t *result=panel_result_find(snapshot,sequence);
+  if(!result)continue;
+  const panel_config_t saved=snapshot->config;
+  if(result->state!=PANEL_WRITE_IDLE || saved.profile_override!=config.profile_override ||
+     saved.address!=config.address || saved.baud!=config.baud || saved.parity!=config.parity ||
+     saved.wiring!=config.wiring)return "PROFILE_REJECTED_AFTER_SN";
+  return NULL;
+ }while(esp_timer_get_time()<deadline);
+ return "PROFILE_UNCERTAIN_AFTER_SN";
+}
+
+typedef struct {const char *name;size_t offset,size;} batch_identity_field_t;
+#define BATCH_ID_FIELD(name,field) {name,offsetof(factory_record_t,field),sizeof(((factory_record_t *)0)->field)}
+static const batch_identity_field_t batch_identity_fields[]={
+ BATCH_ID_FIELD("hw_system",hw_system),BATCH_ID_FIELD("hw_controller",hw_controller),
+ BATCH_ID_FIELD("hw_dsp",hw_dsp),BATCH_ID_FIELD("hw_bms",hw_bms),BATCH_ID_FIELD("batch",batch),
+ BATCH_ID_FIELD("production_time",production_time),BATCH_ID_FIELD("hardware_number",controller_sn),
+ BATCH_ID_FIELD("work_order",work_order),BATCH_ID_FIELD("station_id",station_id),
+};
+#undef BATCH_ID_FIELD
+
+typedef struct {
+ panel_config_t config;
+ panel_preferences_t preferences;
+ unsigned preference_mask;
+ factory_record_t identity;
+ const char *hardware_code;
+#ifdef ESP_PLATFORM
+ panel_servers_t servers;
+ bool write_servers;
+#endif
+ bool write_identity;
+ bool restart;
+} batch_options_t;
+
+static bool batch_number(const cJSON *item,unsigned low,unsigned high,unsigned *value)
+{
+ if(!cJSON_IsNumber(item) || !(item->valuedouble>=low && item->valuedouble<=high))return false;
+ *value=(unsigned)item->valuedouble;
+ return item->valuedouble==*value;
+}
+
+static const char *batch_prepare_options(const cJSON *options,const uint8_t mac[6],const char *sn,
+                                         bool compact,batch_options_t *prepared)
+{
+ factory_record_t old={0};
+ if(!compact){
+  factory_result_t read=factory_identity_read(&old);
+  if(read!=FACTORY_OK && read!=FACTORY_UNPROVISIONED)return factory_result_name(read);
+  char legacy_sn[17];
+  if((read==FACTORY_OK && strcmp(old.sn,sn)) ||
+     (read==FACTORY_UNPROVISIONED && factory_identity_admin_sn(legacy_sn,sizeof(legacy_sn)) && strcmp(legacy_sn,sn)))
+   return "SN_ALREADY_ASSIGNED";
+  if(read==FACTORY_OK){
+   prepared->identity=old;
+   /* Locked, identical records have an idempotent provisioning path. */
+   prepared->identity.locked=false;
+  }else{
+   memcpy(prepared->identity.mac,mac,sizeof(prepared->identity.mac));
+   strcpy(prepared->identity.product,FACTORY_PANEL_MODEL);
+   strcpy(prepared->identity.model,FACTORY_PANEL_MODEL);
+   strcpy(prepared->identity.hw_system,"UNSET");
+   strcpy(prepared->identity.hw_controller,"UNSET");
+   strcpy(prepared->identity.batch,"UNSET");
+  }
+  strcpy(prepared->identity.sn,sn);
+ }
+ for(const cJSON *item=options->child;item;item=item->next){
+  const char *key=item->string;
+  if(cJSON_GetObjectItemCaseSensitive(options,key)!=item)return "INVALID_ARGUMENT";
+  unsigned value;
+  if(!strcmp(key,"firmware")){
+   if(!cJSON_IsString(item) || !item->valuestring[0])return "INVALID_ARGUMENT";
+   if(strcmp(item->valuestring,esp_app_get_description()->version))return "FIRMWARE_MISMATCH";
+  }else if(!strcmp(key,"restart")){
+   if(!cJSON_IsBool(item))return "INVALID_ARGUMENT";
+   prepared->restart=cJSON_IsTrue(item);
+  }else if(!strcmp(key,"led_brightness")){
+   if(!batch_number(item,0,100,&value))return "INVALID_ARGUMENT";
+   prepared->preferences.feedback.led_brightness=(uint8_t)((value*255U+50U)/100U);
+   prepared->preference_mask|=PANEL_PREF_LED_BRIGHTNESS;
+  }else if(!strcmp(key,"display_brightness")){
+   if(!batch_number(item,10,100,&value))return "INVALID_ARGUMENT";
+   prepared->preferences.display.brightness=(uint8_t)value;
+   prepared->preference_mask|=PANEL_PREF_BRIGHTNESS;
+  }else if(!strcmp(key,"display_timeout")){
+   if(!batch_number(item,0,PANEL_DISPLAY_TIMEOUT_COUNT-1,&value))return "INVALID_ARGUMENT";
+   prepared->preferences.display.timeout_index=(uint8_t)value;
+   prepared->preference_mask|=PANEL_PREF_TIMEOUT;
+  }else if(!strcmp(key,"address")){
+   if(!batch_number(item,1,247,&value))return "INVALID_ARGUMENT";
+   prepared->config.address=(uint8_t)value;
+  }else if(!strcmp(key,"baud")){
+   if(!batch_number(item,1200,115200,&value))return "INVALID_ARGUMENT";
+   prepared->config.baud=value;
+  }else if(!strcmp(key,"parity")){
+   if(!batch_number(item,0,2,&value))return "INVALID_ARGUMENT";
+   prepared->config.parity=(uint8_t)value;
+  }else if(!strcmp(key,"wiring")){
+   if(!batch_number(item,0,2,&value))return "INVALID_ARGUMENT";
+   prepared->config.wiring=PANEL_WIRING_HARDWARE;
+  }else if(compact){
+#ifdef ESP_PLATFORM
+   if(!strcmp(key,"mqtt_port") || !strcmp(key,"mqtt_host") || !strcmp(key,"weather_forecast_url") ||
+      !strcmp(key,"weather_city_url") || !strcmp(key,"weather_location_url") || !strcmp(key,"ota_origin")){
+    if(!prepared->write_servers && !panel_servers_read(&prepared->servers))return "SERVER_STORAGE_READ_FAILED";
+    if(!strcmp(key,"mqtt_port")){
+     if(!batch_number(item,0,65535,&value))return "INVALID_ARGUMENT";
+     prepared->servers.mqtt_port=(uint16_t)value;
+    }else if(!cJSON_IsString(item) || !panel_servers_set_text(&prepared->servers,key,item->valuestring))return "INVALID_ARGUMENT";
+    prepared->write_servers=true;
+    prepared->restart=true;
+    continue;
+   }
+#endif
+   if(strcmp(key,"hw_controller") || !cJSON_IsString(item) || !item->valuestring[0])return "INVALID_ARGUMENT";
+   prepared->hardware_code=item->valuestring;
+  }else{
+   const batch_identity_field_t *field=NULL;
+   for(size_t i=0;i<sizeof(batch_identity_fields)/sizeof(batch_identity_fields[0]);i++)
+    if(!strcmp(key,batch_identity_fields[i].name)){field=&batch_identity_fields[i];break;}
+   if(!field || !cJSON_IsString(item) || strlen(item->valuestring)>=field->size)return "INVALID_ARGUMENT";
+   char *destination=(char *)&prepared->identity+field->offset;
+   memset(destination,0,field->size);
+   strcpy(destination,item->valuestring);
+   prepared->write_identity=true;
+  }
+ }
+ if(!panel_config_valid(&prepared->config))return "INVALID_ARGUMENT";
+ if(prepared->write_identity){
+  if(!prepared->identity.production_time[0])return "PRODUCTION_TIME_REQUIRED";
+  factory_result_t valid=factory_record_validate(&prepared->identity);
+  if(valid!=FACTORY_OK)return factory_result_name(valid);
+  if(old.locked && !factory_record_same_identity(&old,&prepared->identity))return "LOCKED";
+ }
+ return NULL;
+}
+
+static const char *batch_save(cJSON *obj,const uint8_t *mac,const char *sn,panel_profile_t profile,
+                             const cJSON *options,bool compact,bool *restart)
+{
+ panel_snapshot_t snapshot;
+ if(!panel_bus_snapshot(&snapshot))return "NOT_READY";
+ if(snapshot.command_busy || snapshot.scanning)return request.command==PANEL_USB_CONFIG_COMMAND?"BUS_BUSY":"BUSY";
+ if(snapshot.profile_locked && snapshot.config.profile_override!=profile)return "MODEL_LOCKED";
+ panel_profile_t live=live_inverter_profile(&snapshot);
+ if(profile!=PANEL_PROFILE_UNKNOWN && live!=PANEL_PROFILE_UNKNOWN && live!=profile){
+  cJSON_AddNumberToObject(obj,"live_profile",live);
+  return "MODEL_MISMATCH";
+ }
+
+ batch_options_t prepared={.config=snapshot.config};
+ prepared.config.profile_override=profile;
+ if(options){
+  const char *error=batch_prepare_options(options,mac,sn,compact,&prepared);
+  if(error)return error;
+ }
+ factory_result_t saved=compact?factory_identity_panel_provision(sn,prepared.hardware_code):
+     prepared.write_identity?factory_identity_provision(&prepared.identity):
+     factory_identity_set_admin_sn(sn,!CONFIG_DIRECT_IDENTITY_PRODUCTION);
+ if(saved!=FACTORY_OK)return factory_result_name(saved);
+ cJSON_AddStringToObject(obj,"saved_sn",sn);
+ if(prepared.write_identity){
+  /* A matching full record can repair the legacy override used at boot. */
+  char legacy_sn[17];
+  if(factory_identity_admin_sn(legacy_sn,sizeof(legacy_sn)) && strcmp(legacy_sn,sn) &&
+     factory_identity_set_admin_sn(sn,!CONFIG_DIRECT_IDENTITY_PRODUCTION)!=FACTORY_OK)
+   return "LEGACY_SN_FAILED_AFTER_IDENTITY";
+ }
+
+ const char *error=batch_write_config(&snapshot,prepared.config);
+ if(error)return error;
+#ifdef ESP_PLATFORM
+ if(prepared.write_servers && !panel_servers_save(&prepared.servers))return "SERVER_SETTINGS_FAILED_AFTER_SN";
+#endif
+ if(prepared.preference_mask){
+  if(!panel_preferences_update(&prepared.preferences,prepared.preference_mask))return "PREFERENCES_FAILED_AFTER_SN";
+  panel_preferences_t actual;
+  if(!panel_preferences_get(&actual) ||
+     ((prepared.preference_mask&PANEL_PREF_LED_BRIGHTNESS) &&
+      actual.feedback.led_brightness!=prepared.preferences.feedback.led_brightness) ||
+     ((prepared.preference_mask&PANEL_PREF_BRIGHTNESS) &&
+      actual.display.brightness!=prepared.preferences.display.brightness) ||
+     ((prepared.preference_mask&PANEL_PREF_TIMEOUT) &&
+      (actual.display.timeout_index!=prepared.preferences.display.timeout_index ||
+       actual.blank!=(prepared.preferences.display.timeout_index!=0))))return "PREFERENCES_READBACK_AFTER_SN";
+  if(prepared.preference_mask&PANEL_PREF_LED_BRIGHTNESS)
+   full_indicators_set_brightness(actual.feedback.led_brightness);
+  full_ui_reload_local_preferences();
+ }
+
+ char mac_text[18];
+ snprintf(mac_text,sizeof(mac_text),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+ cJSON_AddStringToObject(obj,"mac",mac_text);
+ cJSON_AddNumberToObject(obj,"configured_profile",profile);
+ cJSON_AddNumberToObject(obj,"boot_session",boot_session);
+ if(options){
+  cJSON_AddStringToObject(obj,"firmware",esp_app_get_description()->version);
+  inspect_inverter(obj);
+  inspect_preferences(obj);
+  *restart=prepared.restart
+#ifdef ESP_PLATFORM
+      || prepared.write_servers
+#endif
+      ;
+ }
+ return "OK";
+}
+
+static bool batch_json_body_valid(const char *json,size_t length)
+{
+ if(!length || length>PANEL_BATCH_OPTIONS_MAX || memchr(json,0,length))return false;
+ /* cJSON exposes strings as NUL-terminated pointers, so reject a decoded NUL. */
+ for(size_t i=0;i+1<length;i++){
+  if(json[i]!='\\')continue;
+  i++;
+  if(length-i>=5 && !memcmp(json+i,"u0000",5))return false;
+ }
+ return true;
+}
+
+static const char *batch_request(cJSON *obj,bool *restart)
+{
+ /* This command is reachable only from the native USB factory dispatcher. */
+ const bool usb_config=request.command==PANEL_USB_CONFIG_COMMAND;
+ const bool compact=usb_config || request.command==PANEL_RUNTIME_CONFIG_V3_COMMAND;
+ const bool extended=compact || request.command==PANEL_BATCH_V2_COMMAND;
+ if(request.length<=PANEL_BATCH_HEADER)return "INVALID_ARGUMENT";
+ const uint8_t *payload=request.payload;
+ size_t options_offset=PANEL_BATCH_HEADER;
+ if(!usb_config){
+  const size_t password_offset=PANEL_BATCH_HEADER+(extended?1U:0U);
+  const size_t password_length=extended?payload[PANEL_BATCH_HEADER]:request.length-PANEL_BATCH_HEADER;
+  options_offset=password_offset+password_length;
+  if(!password_length || password_length>PANEL_BATCH_PASSWORD_MAX || options_offset>request.length)return "INVALID_ARGUMENT";
+  char password[PANEL_BATCH_PASSWORD_MAX+1]={0};
+  memcpy(password,payload+password_offset,password_length);
+  bool valid=strlen(password)==password_length && admin_sn_password_valid(password);
+  mbedtls_platform_zeroize(password,sizeof(password));
+  if(!valid)return "AUTH_FAILED";
+ }
+
+ uint8_t mac[6];
+ if(esp_read_mac(mac,ESP_MAC_WIFI_STA)!=ESP_OK || memcmp(mac,payload,sizeof(mac)))return "MAC_MISMATCH";
+ panel_profile_t profile=(panel_profile_t)payload[6];
+ if(profile!=PANEL_PROFILE_UNKNOWN && !panel_profile_supported(profile))return "INVALID_ARGUMENT";
+ char sn[17]={0};
+ for(unsigned i=0;i<16;i++){
+  uint8_t c=payload[7+i];
+  if(!((c>='A' && c<='Z') || (c>='0' && c<='9')))return "INVALID_ARGUMENT";
+  sn[i]=(char)c;
+ }
+ cJSON *options=NULL;
+ if(extended){
+  const char *json=(const char *)(payload+options_offset);
+  const size_t length=request.length-options_offset;
+  if(!batch_json_body_valid(json,length))return "INVALID_ARGUMENT";
+  const char *end=NULL;
+  options=cJSON_ParseWithLengthOpts(json,length,&end,0);
+  while(end && end<json+length && (*end==' ' || *end=='\r' || *end=='\n' || *end=='\t'))end++;
+  if(!cJSON_IsObject(options) || end!=json+length){cJSON_Delete(options);return "INVALID_ARGUMENT";}
+ }
+ for(unsigned attempt=0;!ota_service_admin_begin();attempt++){
+  if(!usb_config){cJSON_Delete(options);return "BUSY";}
+  bool upgrading=false,admin=false;
+  bool status=ota_service_try_get_panel_status(NULL,&upgrading,&admin);
+  if(upgrading || attempt>=8){
+   cJSON_Delete(options);
+   return upgrading?"OTA_BUSY":!status?"ADMIN_NOT_READY":
+          panel_weather_network_busy()?"WEATHER_BUSY":admin?"ADMIN_BUSY":"ADMIN_RETRY";
+  }
+  vTaskDelay(pdMS_TO_TICKS(100));
+ }
+ const char *result=batch_save(obj,mac,sn,profile,options,compact,restart);
+ cJSON_Delete(options);
+ if(!*restart)ota_service_admin_end();
+ return result;
 }
 
 static void process(void){
  cJSON *obj=cJSON_CreateObject();
- if(!obj){reply_json("{\"result\":\"BUSY\"}");return;}
+ if(!obj){reply_json("{\"result\":\"USB_NO_MEMORY\"}");return;}
  const char *result="OK";
+ bool restart=false;
  if(request.command==1){inspect(obj);}
  else if(request.command==4){inspect(obj);diagnostics(obj);}
  else if(request.command==7){
@@ -444,12 +645,23 @@ static void process(void){
    cJSON_AddBoolToObject(obj,"upgrade_authorized",false);
    cJSON_AddStringToObject(obj,"capability",pending?"QUERYING":queried!=8?"NOT_QUERIED":!id.valid_mask?"UNSUPPORTED_OR_NO_REPLY":id.valid_mask!=255?"PARTIAL":"IDENTITY_READ_ONLY");
   }else result="BUSY";
- }else if(cdc_request())result=panel_cdc(obj);
+ }else if(request.command>=PANEL_BATCH_COMMAND && request.command<=PANEL_USB_CONFIG_COMMAND)
+  result=batch_request(obj,&restart);
+ else if(request.command==PANEL_USB_SN_CORRECTION_COMMAND)result=correct_usb_sn(obj,&restart);
  else result="UNSUPPORTED";
  char *json=cJSON_AddStringToObject(obj,"result",result)?cJSON_PrintUnformatted(obj):NULL;
- reply_json(json?json:"{\"result\":\"BUSY\"}");
+ /* A failed reply allocation here may follow a successful write. */
+ bool replied=reply_json(json?json:"{\"result\":\"USB_REPLY_FAILED\"}");
+ bool restart_sent=restart && json && replied;
  cJSON_free(json);
  cJSON_Delete(obj);
+ if(restart){
+  if(restart_sent && usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(500))==ESP_OK){
+   vTaskDelay(pdMS_TO_TICKS(350));
+   esp_restart();
+  }
+  ota_service_admin_end();
+ }
 }
 typedef struct {
  TaskHandle_t owner;
@@ -468,47 +680,34 @@ static void factory_worker(void *arg){
  * full validation stack synchronously before accepting another command. */
 static void factory_execute(bool binary,admin_sn_result_t result,const char *sn){
  if(!binary && result==ADMIN_SN_NONE)return;
- /* The ordinary PC path needs no per-request 12 KiB task allocation. */
- if(binary && cdc_request()){process();return;}
+ if(binary && (request.command==1 || request.command==PANEL_USB_CONFIG_COMMAND))
+  atomic_store(&last_factory_ms,(uint32_t)(esp_timer_get_time()/1000));
  factory_work_t work={.owner=xTaskGetCurrentTaskHandle(),.binary=binary,.result=result};
  if(sn)snprintf(work.sn,sizeof(work.sn),"%s",sn);
  TaskHandle_t worker=NULL;
  if(xTaskCreate(factory_worker,"panel_usb_cmd",12288,&work,2,&worker)!=pdPASS){
-  if(binary)reply_json("{\"result\":\"BUSY\"}");
+  if(binary)reply_json("{\"result\":\"USB_NO_MEMORY\"}");
   else printf("[PANEL_USB] BUSY_NO_MEMORY\n");
   return;
  }
  ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
  vTaskDelete(worker);
 }
-/* Delay the large legacy allocation until the header identifies its command. */
+/* Only the factory protocol runs here, on an explicitly separate port mode. */
 static void serial_byte(uint8_t byte,bool *discard){
- if(parser){
-  if(factory_parser_feed_view(parser,byte,&request))factory_execute(true,ADMIN_SN_NONE,NULL);
-  if(!parser->used){free(parser);parser=NULL;}
-  return;
+ if(!parser && byte==0xc5){
+  memset(&admin_input,0,sizeof(admin_input));
+  parser=calloc(1,sizeof(*parser));
+  if(!parser){*discard=true;return;}
  }
- if(pc_used || byte==0xc5){
-  if(!pc_used)memset(&admin_input,0,sizeof(admin_input));
-  if(pc_used==1 && byte!=0x46){pc_used=byte==0xc5?1U:0U;return;}
-  pc_rx[pc_used++]=byte;
-  if(pc_used==3 && byte!=1){pc_used=0;return;}
-  if(pc_used<10)return;
-  size_t length=pc_rx[8]|(size_t)pc_rx[9]<<8;
-  if(length>FACTORY_PAYLOAD_MAX){pc_used=0;return;}
-  if(pc_rx[3]<16 || pc_rx[3]>20 || length>PC_RX_BYTES-14U){
-   parser=calloc(1,sizeof(*parser));
-   if(!parser){pc_used=0;*discard=true;return;}
-   memcpy(parser->bytes,pc_rx,pc_used);parser->used=pc_used;pc_used=0;
-   return;
+ if(parser){
+  if(factory_parser_feed_view(parser,byte,&request)){
+   if(request.command<16 || request.command>20)factory_execute(true,ADMIN_SN_NONE,NULL);
   }
-  if(pc_used<length+14U)return;
-  if(cdc_u32(pc_rx+10+length)==factory_wire_crc32(pc_rx+2,8+length)){
-   request=(factory_frame_view_t){.command=pc_rx[3],.id=cdc_u32(pc_rx+4),
-     .length=(uint16_t)length,.payload=pc_rx+10};
-   pc_reply=true;process();pc_reply=false;
+  if(!parser->used){
+   mbedtls_platform_zeroize(parser->bytes,sizeof(parser->bytes));
+   free(parser);parser=NULL;
   }
-  pc_used=0;
   return;
  }
  char sn[17]={0};
@@ -523,19 +722,27 @@ static void factory_task(void *arg){
  for(;;){uint32_t tick=(uint32_t)(esp_timer_get_time()/1000);atomic_store(&usb_tick,tick);
   int n=usb_serial_jtag_read_bytes(rx,sizeof(rx),pdMS_TO_TICKS(50));
   int64_t now=esp_timer_get_time();
-  if(now-last>1000000){free(parser);parser=NULL;pc_used=0;discard=false;}
+  if(now-last>1000000){
+   if(parser)mbedtls_platform_zeroize(parser->bytes,sizeof(parser->bytes));
+   free(parser);parser=NULL;discard=false;
+  }
   if(n>0){
    last=now;
    for(int i=0;i<n && !discard;i++)serial_byte(rx[i],&discard);
+   mbedtls_platform_zeroize(rx,(size_t)n);
   }
  }
 }
 bool panel_usb_service_start(void){
  usb_serial_jtag_driver_config_t conf={.tx_buffer_size=1024,.rx_buffer_size=512};
  if(usb_serial_jtag_driver_install(&conf)!=ESP_OK)return false;
+#ifndef PANEL_BMS_GATEWAY_ENABLED
  usb_serial_jtag_vfs_use_driver();setvbuf(stdout,NULL,_IONBF,0);
+#endif
+ boot_session=esp_random();
  /* Deep record validation uses an on-demand worker stack. */
  bool started=xTaskCreate(factory_task,"panel_usb",6144,NULL,2,NULL)==pdPASS;
+ if(!started)(void)usb_serial_jtag_driver_uninstall();
  atomic_store(&usb_started,started);return started;
 }
 bool panel_usb_service_software_healthy(void){return atomic_load(&usb_started)&&

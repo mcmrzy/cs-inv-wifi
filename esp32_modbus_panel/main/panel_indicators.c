@@ -7,7 +7,7 @@ static uint16_t cached(const panel_snapshot_t *s,uint16_t reg)
 static panel_led_t steady(panel_led_color_t c){return (panel_led_t){c,LED_STEADY};}
 static panel_led_t breathe(panel_led_color_t c){return (panel_led_t){c,LED_BREATHE};}
 
-void panel_indicators_policy(const panel_snapshot_t *s,const panel_led_network_t *net,uint32_t now,panel_led_t out[4])
+void panel_indicators_policy(const panel_snapshot_t *s,const panel_led_network_t *net,panel_led_t out[4])
 {
     if(!out)return;
     for(unsigned i=0;i<4;i++)out[i]=steady(LED_OFF);
@@ -22,10 +22,9 @@ void panel_indicators_policy(const panel_snapshot_t *s,const panel_led_network_t
     bool alarm_fresh=panel_fresh(s,0x46) && panel_fresh(s,0x47) &&
                      panel_fresh(s,0x48) && panel_fresh(s,0x49);
     bool warning=w1 || w2 || (terminal_ok && ((terminal>>6)&3U)==2U);
-    /* A lost link never clears the last observed fault. Missing alarm/status
-     * data is a local warning after a five-second startup grace period. */
+    /* A lost link never clears the last observed fault. */
     if(fault)out[LED_ALM]=steady(LED_RED);
-    else if(warning || (now>=5000U && (!mode_ok || !alarm_fresh)))out[LED_ALM]=steady(LED_YELLOW);
+    else if(warning)out[LED_ALM]=steady(LED_YELLOW);
 
     if(mode_ok && !fault){
         if(mode==0 || mode==1 || mode==9 || mode==10)out[LED_RUN]=breathe(LED_YELLOW);

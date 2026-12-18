@@ -10,16 +10,14 @@ static void product_tile(lv_draw_ctx_t *ctx,const lv_area_t *a,unsigned index)
     static const panel_indexed_art_t *const details[]={&grid_category_art,&battery_category_art,
         &solar_category_art,&bms_category_art,&temperature_category_art,&generator_category_art,
         &energy_category_art,&modes_category_art};
-    static const uint8_t *const detail_light_palettes[]={NULL,battery_category_light_palette,
-        NULL,bms_category_light_palette,NULL,generator_category_light_palette,NULL,NULL};
+    static const uint8_t *const detail_light_palettes[]={grid_category_light_palette,battery_category_light_palette,
+        solar_category_light_palette,bms_category_light_palette,temperature_category_light_palette,
+        generator_category_light_palette,energy_category_light_palette,modes_category_light_palette};
     bool settings=product_mode==3;
     if(index>=(settings?PANEL_SETTING_GROUPS:PANEL_DETAIL_PAGES))return;
     tile_background(ctx,a,selection==(int)index);
     panel_indexed_art_t art=*(settings?setting_category_art[index]:details[index]);
-    if(theme==&light){
-        const uint8_t *palette=settings?setting_category_light_palettes[index]:detail_light_palettes[index];
-        if(palette)art.palette=palette;
-    }
+    if(theme==&light)art.palette=settings?setting_category_light_palettes[index]:detail_light_palettes[index];
     int x=a->x1+(settings?(lv_area_get_width(a)-art.width)/2:6);
     int y=a->y1+(settings?2:(lv_area_get_height(a)-art.height)/2);
     panel_indexed_art_draw(ctx,&art,x,y);
@@ -39,24 +37,36 @@ static void product_fit(lv_obj_t *obj,const char *text,const lv_font_t *font,int
     text_spacing(obj,spacing);
 }
 
+/* Set only final tile styles. Applying a list row first dirties every tile,
+ * even when only two custom-drawn backgrounds changed. */
+static void product_tile_label(unsigned i,int x,int y,int w,int h,int dx,int dy,int text_width,
+                               const char *name,bool centered,bool active,int previous)
+{
+    row_t *r=place_row(i,x,y,w,h);
+    background_opacity(r->card,LV_OPA_TRANSP);
+    text_align(r->label,centered?LV_TEXT_ALIGN_CENTER:LV_TEXT_ALIGN_LEFT);
+    place(r->label,dx,dy,text_width,-1);
+    product_fit(r->label,name,&panel_lvgl_body_font,text_width);
+    label(r->label,name,active?theme->accent:theme->text);
+    label(r->value,"",theme->text);
+    if(active!=(previous==(int)i))lv_obj_invalidate(r->card);
+}
+
 static void product_gallery(const panel_view_t *v)
 {
     bool settings=v->setting_groups;
     unsigned columns=settings?PANEL_SETTING_GROUP_COLUMNS:PANEL_DETAIL_COLUMNS,count=settings?PANEL_SETTING_GROUPS:PANEL_DETAIL_PAGES;
     int top=settings?52:49,pitch=settings?55:42,height=settings?50:38;
     int width=settings?96:148,label_x=settings?2:44,label_y=settings?28:9;
+    int previous=selection;
     layout(count,0,20,-1,false,false);
     for(unsigned i=0;i<count;i++){
         int x=8+(int)(i%columns)*(width+8),y=top+(int)(i/columns)*pitch;
         const char *name=settings?panel_setting_group_label(i,v->language_en):
             panel_detail_group_label(i,v->language_en);
-        apply_row(i,x,y,width,height,name,"",v->selected==(int)i);
-        background_opacity(rows[i].card,LV_OPA_TRANSP);
-        text_align(rows[i].label,settings?LV_TEXT_ALIGN_CENTER:LV_TEXT_ALIGN_LEFT);
         int text_width=width-label_x-(settings?2:4);
-        place(rows[i].label,label_x,label_y,text_width,-1);
-        product_fit(rows[i].label,name,&panel_lvgl_body_font,text_width);
-        label(rows[i].label,name,v->selected==(int)i?theme->blue:theme->text);
+        product_tile_label(i,x,y,width,height,label_x,label_y,text_width,name,settings,
+                           v->selected==(int)i,previous);
     }
     selection=v->selected;
 }
@@ -81,10 +91,9 @@ static void product_value(unsigned row,int x,int y,int width,int height,
     row_t *r=place_row(row,x,y,width,height);
     bool editing=scene==SCENE_SETTING_EDITOR;
     bool draft=editing && row==2;
-    fill(r->card,theme->card);
+    bool lead=scene==SCENE_DASHBOARD && row==0;
+    fill(r->card,lead?theme->lead:theme->card);
     background_opacity(r->card,draft?LV_OPA_TRANSP:LV_OPA_COVER);
-    text_align(r->label,LV_TEXT_ALIGN_CENTER);
-    text_align(r->value,LV_TEXT_ALIGN_CENTER);
     int text_width=width-8;
     const lv_font_t *name_font=english?&panel_lvgl_body_font:&small_font;
     bool wrap=english && editing;
@@ -105,7 +114,22 @@ static void product_value(unsigned row,int x,int y,int width,int height,
         text_font(r->value,font);
         text_spacing(r->value,0);
     }else product_fit(r->value,value,font,text_width);
-    int gap=height<40?-4:3;
+    int inset=lead && dashboard_symbol()?46:14;
+    int name_w=lead?product_text_width(name,name_font,0):0;
+    bool inline_value=lead && name_w+product_text_width(value,font,0)<=width-inset-24;
+    if(lead && (lv_obj_get_style_text_align(r->label,0)==LV_TEXT_ALIGN_LEFT)!=inline_value)
+        lv_obj_invalidate(r->card);
+    if(inline_value){
+        text_align(r->label,LV_TEXT_ALIGN_LEFT);
+        text_align(r->value,LV_TEXT_ALIGN_RIGHT);
+        place(r->label,inset,(height-name_h)/2,name_w,-1);
+        place(r->value,inset+name_w+10,(height-value_h)/2,width-inset-name_w-24,-1);
+        label(r->label,name,theme->detail);label(r->value,value,color);
+        return;
+    }
+    text_align(r->label,LV_TEXT_ALIGN_CENTER);
+    text_align(r->value,LV_TEXT_ALIGN_CENTER);
+    int gap=height<40?-4:lead?0:3;
     int name_y=editing?12:LV_MAX(english?0:2,(height-name_h-gap-value_h)/2);
     int value_y=editing?65-value_h/2:name_y+name_h+gap;
     place(r->label,4,name_y,text_width,-1);
@@ -134,7 +158,7 @@ static void product_editor(const panel_view_t *v,bool has_notice)
         (v->stale_rows|v->unread_rows)&2?theme->muted:theme->text;
     const lv_font_t *value=v->language_en?&panel_lvgl_body_font:&headline_font;
     product_value(1,8,58,148,104,current,v->values[1],value,current_color,v->language_en);
-    product_value(2,164,58,148,104,v->rows[2],v->values[2],value,theme->blue,v->language_en);
+    product_value(2,164,58,148,104,v->rows[2],v->values[2],value,theme->accent,v->language_en);
     const lv_font_t *hint_font=v->language_en || product_text_width(v->subtitle,&panel_lvgl_body_font,0)<=292?
         &panel_lvgl_body_font:&small_font;
     product_fit(subtitle,v->subtitle,hint_font,292);
@@ -157,8 +181,17 @@ static void dashboard_value(const panel_view_t *v,unsigned source,unsigned row,c
         snprintf(marked,sizeof(marked),"%s*",value);
         value=marked;
     }
+    static const uint8_t energy[]={PANEL_HOME_GRID,PANEL_HOME_BATTERY,PANEL_HOME_SOLAR,PANEL_HOME_BATTERY,
+                                   PANEL_HOME_COUNT,PANEL_HOME_COUNT,PANEL_HOME_LOAD,PANEL_HOME_COUNT};
+    bool primary=row==0;
+    unsigned source_color=energy[v->illustration%8];
+    uint32_t ink=primary && source_color<PANEL_HOME_COUNT?home_color(source_color):theme->text;
+    /* Keep long or signed readings and the history marker on one line. */
+    if(primary && dashboard_symbol() && product_text_width(value,&headline_font,0)+
+       product_text_width(name,v->language_en?&panel_lvgl_body_font:&small_font,0)<=width-70)
+        font=&headline_font;
     product_value(row,x,y,width,height,name,value,font,
-                  stale || !strcmp(value,"--")?theme->muted:theme->text,v->language_en);
+                  stale || !strcmp(value,"--")?theme->muted:ink,v->language_en);
 }
 
 static void product_dashboard(const panel_view_t *v,bool has_notice)

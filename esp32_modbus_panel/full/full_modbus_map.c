@@ -1,4 +1,5 @@
 #include "full_modbus_map.h"
+#include "panel_build_options.h"
 
 void full_mb_battery(const panel_snapshot_t *s,direct_inverter_battery_t *out)
 {
@@ -125,8 +126,33 @@ static const uint16_t nonnegative_regs[]={0x50,0x52,0x58,0x5a,0x5d,0x80,0x84,0x9
 static bool home_fresh(const panel_snapshot_t *s,uint16_t address,const uint32_t *after)
 {
     uint32_t stamp=panel_stamp(s,address);
-    return !s->scanning && s->now_ms-stamp<FULL_MB_MEASUREMENT_FRESH_MS &&
+    return !s->scanning && s->now_ms-stamp<panel_display_timeout_ms(FULL_MB_MEASUREMENT_FRESH_MS) &&
         (!after || (int32_t)(stamp-*after)>0);
+}
+
+/* Board specifications: PWR.2KH.12H1 V1.0, CT3KU V2.2, CT6KU V1.5,
+ * CT12KU V3.0. The PV meter reports total input across all MPPTs. */
+static void home_ratings(const panel_snapshot_t *s,panel_home_readings_t *out)
+{
+    if(s->scanning)return;
+    if(s->lcd_12ku_kw && (!s->config.profile_override || s->config.profile_override==PANEL_PROFILE_12KU)){
+        out->rated_watts=s->lcd_12ku_kw*1000U;
+        out->pv_max_watts=15000;
+        return;
+    }
+    panel_profile_t model=panel_effective_profile(s);
+    if(!panel_profile_supported(model))return;
+    uint16_t a,b;
+    if(fresh_value(s,0x38,&a) && fresh_value(s,0x39,&b) &&
+       !panel_profile_same_family(model,panel_detect_profile(a,b)))return;
+    switch(model){
+    case PANEL_PROFILE_2KU: out->rated_watts=2000;out->pv_max_watts=3000;break;
+    case PANEL_PROFILE_3KU: out->rated_watts=3600;out->pv_max_watts=5000;break;
+    case PANEL_PROFILE_6KU:
+    case PANEL_PROFILE_6KU_PARALLEL: out->rated_watts=6500;out->pv_max_watts=9000;break;
+    case PANEL_PROFILE_12KU: out->rated_watts=12000;out->pv_max_watts=15000;break;
+    default:break;
+    }
 }
 
 void full_mb_home(const panel_snapshot_t *s,const uint32_t *after,panel_home_readings_t *out)
@@ -135,8 +161,16 @@ void full_mb_home(const panel_snapshot_t *s,const uint32_t *after,panel_home_rea
     if(!s)return;
     const bool three=panel_is_3ku(s);
     const uint16_t volts[]={0x50,0x96,0x80,0x58};
+    const uint16_t amps[]={0x51,0x97,0x81,0x59};
     uint16_t raw,current;
+    home_ratings(s,out);
     for(unsigned i=0;i<PANEL_HOME_COUNT;i++){
+        if(panel_value(s,amps[i],&raw) && (i!=PANEL_HOME_SOLAR || raw<=INT16_MAX)){
+            int32_t a=(int16_t)raw;
+            out->deciamps[i]=i==PANEL_HOME_BATTERY?a:(a+(a<0?-5:5))/10;
+            out->current_available|=1U<<i;
+            if(home_fresh(s,amps[i],after))out->current_fresh|=1U<<i;
+        }
         if(!panel_value(s,volts[i],&raw) || raw>INT16_MAX)continue;
         out->meter[i].decivolts=raw;
         out->meter[i].available=PANEL_HOME_VOLTAGE;
@@ -146,12 +180,13 @@ void full_mb_home(const panel_snapshot_t *s,const uint32_t *after,panel_home_rea
     panel_home_meter_t *battery=&out->meter[PANEL_HOME_BATTERY],*load=&out->meter[PANEL_HOME_LOAD];
     bool fresh;
     uint32_t watts;
-    if(panel_grid_watts(s,&grid->watts,&fresh)){
+    const uint32_t max_age=panel_display_timeout_ms(PANEL_FRESH_MS+1U)-1U;
+    if(panel_grid_watts_at_age(s,max_age,&grid->watts,&fresh)){
         grid->available|=PANEL_HOME_POWER;
         if(fresh && home_fresh(s,0x53,after) && (!three || home_fresh(s,0x5e,after)))
             grid->fresh|=PANEL_HOME_POWER;
     }
-    if(panel_pv_watts(s,&watts,&fresh)){
+    if(panel_pv_watts_at_age(s,max_age,&watts,&fresh)){
         pv->watts=(int32_t)watts;pv->available|=PANEL_HOME_POWER;
         if(fresh && (three?(home_fresh(s,0x98,after) && home_fresh(s,0x9b,after)):
                             home_fresh(s,0xa0,after)))pv->fresh|=PANEL_HOME_POWER;
@@ -170,7 +205,7 @@ void full_mb_home(const panel_snapshot_t *s,const uint32_t *after,panel_home_rea
         }
     }
     if(panel_value(s,0x84,&raw) && raw<=1000){
-        out->battery_soc=(uint8_t)(raw/10U);battery->available|=PANEL_HOME_SOC;
+        out->battery_soc=(uint8_t)(panel_reported_soc_tenths(s,raw)/10U);battery->available|=PANEL_HOME_SOC;
         if(home_fresh(s,0x84,after))battery->fresh|=PANEL_HOME_SOC;
     }
 }
@@ -254,7 +289,7 @@ bool full_mb_measurement(const panel_snapshot_t *s,RunParamDef *out,uint32_t *re
     next.OutputWatt=(int16_t)raw_value(s,0x5b);
     next.OutputVA=(int16_t)raw_value(s,0x5c);
     next.LoadPercent=raw_value(s,0x5d);
-    next.BatVolt=raw_value(s,0x80);next.BatterySOC=raw_value(s,0x84)/10U;
+    next.BatVolt=raw_value(s,0x80);next.BatterySOC=panel_reported_soc_tenths(s,raw_value(s,0x84))/10U;
     int16_t current=(int16_t)raw_value(s,0x81);
     uint16_t power=magnitude((int16_t)raw_value(s,0x85));
     /* Share direction with CHG. 3KU signed watts retain small loads when
@@ -319,7 +354,7 @@ bool full_mb_partial_telemetry(const panel_snapshot_t *s,RunParamDef *out,bool w
     READ_FIELD(OutputVA,0x5c,1,int16_t);
     READ_FIELD(LoadPercent,0x5d,1U,uint16_t);
     READ_FIELD(BatVolt,0x80,1U,uint16_t);
-    if(telemetry_reg(s,0x84,&raw) && raw<=1000){out->BatterySOC=raw/10U;MARK(BatterySOC);}
+    if(telemetry_reg(s,0x84,&raw) && raw<=1000){out->BatterySOC=panel_reported_soc_tenths(s,raw)/10U;MARK(BatterySOC);}
     uint16_t current;
     int direction=0;
     bool battery_fresh=false;
@@ -393,9 +428,53 @@ static bool modbus_lead_battery(const panel_snapshot_t *s)
     return fresh_value(s,0x150,&battery) && battery<=1;
 }
 
+static bool full_mb_read_panel_setting(const panel_snapshot_t *s, uint16_t index, uint16_t *value)
+{
+    if (!full_mb_registry_model(s)) return false;
+    const bool three = panel_is_3ku(s);
+    const panel_profile_t profile = panel_effective_profile(s);
+    if ((index == FULL_MB_PANEL_BATTERY_MODE && three) ||
+        (index == FULL_MB_PANEL_BATTERY_MODE_3KU && !three) ||
+        (index == FULL_MB_PANEL_OUTPUT2_DURATION && three)) return false;
+
+    static const uint16_t registers[] = {
+#define FULL_MB_READBACK_ADDRESS(index, key, address, scale) address,
+        FULL_MB_PANEL_READBACKS(FULL_MB_READBACK_ADDRESS)
+#undef FULL_MB_READBACK_ADDRESS
+    };
+    uint16_t address;
+    if (index > FULL_MB_PANEL_READBACK_BASE && index < FULL_MB_CLOUD_CONFIG_END) {
+        address = registers[index - FULL_MB_PANEL_READBACK_BASE - 1];
+    } else {
+        /* 3KU has a separate equalization encoding and bounds below. */
+        if (three || !modbus_lead_battery(s)) return false;
+        switch (index) {
+        case 27: address = 0x4113; break;
+        case 28: address = 0x4114; break;
+        case 30: address = 0x4116; break;
+        default: return false;
+        }
+    }
+    if (address == 0x4110 && profile != PANEL_PROFILE_6KU_PARALLEL && profile != PANEL_PROFILE_12KU) return false;
+    uint16_t reg = panel_setting_current_address(s, panel_setting_find(address));
+    uint16_t raw;
+    if (reg == 0xffff || !fresh_value(s, reg, &raw)) return false;
+    if ((address == 0x4107 && raw > 4) || (address == 0x4110 && raw > 4)) return false;
+    if (reg != 0x350 && reg != 0x351 && raw >= 0xfff0) return false;
+    /* The 3KU panel write value is inverted. MQTT reports semantic enabled. */
+    if (address == 0x411a && three) {
+        *value = (raw >> 8) & 1U;
+        return raw != 0xffff;
+    }
+    return panel_setting_decode_current(s, address, raw, value);
+}
+
 bool full_mb_read_config(const panel_snapshot_t *s,uint16_t index,bool wire,uint16_t *value)
 {
     if(!s || !value)return false;
+    if (wire && (index == 27 || index == 28 || index == 30 ||
+                 index > FULL_MB_PANEL_READBACK_BASE) &&
+        full_mb_read_panel_setting(s, index, value)) return true;
     uint16_t raw,next,reg;
     uint16_t system=system_setting_register(index);
     if(system){
@@ -493,6 +572,32 @@ bool full_mb_make_write(const panel_snapshot_t *s,uint16_t index,uint16_t value,
 {
     if(!s || !command)return false;
     uint16_t reg=write_register(index),raw=value;
+    panel_profile_t profile=panel_effective_profile(s);
+    bool six=profile==PANEL_PROFILE_6KU || profile==PANEL_PROFILE_6KU_PARALLEL;
+    if(wire && (index==18 || index==FULL_MB_PANEL_BATTERY_MODE ||
+                index==FULL_MB_PANEL_BATTERY_CV || index==FULL_MB_PANEL_BATTERY_FLOAT ||
+                index==FULL_MB_PANEL_BATTERY_LOW_ALARM)){
+        uint16_t battery;
+        if(!six || !full_mb_registry_model(s) || !fresh_value(s,0x150,&battery) || battery>4)return false;
+        switch(index){
+        case 18:
+            /* 0.1 A on the wire. 0x4142 is a 10 A base plus 5 A steps. */
+            if(value<100 || value>1300 || value%50U)return false;
+            reg=0x4142;raw=(value-100U)/50U;break;
+        case FULL_MB_PANEL_BATTERY_MODE:reg=0x4107;break;
+        case FULL_MB_PANEL_BATTERY_LOW_ALARM:reg=0x4108;break;
+        case FULL_MB_PANEL_BATTERY_CV:
+        case FULL_MB_PANEL_BATTERY_FLOAT:{
+            bool cv=index==FULL_MB_PANEL_BATTERY_CV;
+            uint16_t other;
+            if(!fresh_value(s,cv?0x178:0x177,&other) || other<480 || other>600 ||
+               (cv?value<other:value>other))return false;
+            reg=cv?0x410a:0x410b;break;
+        }
+        }
+    }
+    if(wire && six && (index==1 || index==10 || index==11 || index==12) &&
+       !full_mb_registry_model(s))return false;
     uint16_t system=system_setting_register(index);
     if(system){
         if(!wire || !panel_profile_supported(panel_effective_profile(s)) || !full_mb_registry_model(s))
@@ -500,13 +605,8 @@ bool full_mb_make_write(const panel_snapshot_t *s,uint16_t index,uint16_t value,
         reg=system;
     }
     if(index==FULL_MB_AC_POWER_INDEX){
-        uint16_t state;
-        if(!wire || !panel_profile_supported(panel_effective_profile(s)) ||
-           !full_mb_registry_model(s) || !fresh_value(s,0x42,&state))return false;
-        bool start=value==1 && (state==2 || (state==8 && !panel_is_3ku(s)));
-        bool stop=value==2 && state>=3 && state<=6;
-        if(!start && !stop)return false;
         reg=0x4123;
+        if(!wire || !full_mb_registry_model(s) || !panel_power_changes_output(reg,value))return false;
     }
     if(reg==0xffff)return false;
     if(wire && soc_setting_register(index)){
@@ -517,10 +617,12 @@ bool full_mb_make_write(const panel_snapshot_t *s,uint16_t index,uint16_t value,
             return false;
     }
     if(wire && index>=26 && index<=30){
-        if(panel_effective_profile(s)!=PANEL_PROFILE_3KU || !full_mb_registry_model(s) ||
+        if((profile!=PANEL_PROFILE_3KU && !six) || !full_mb_registry_model(s) ||
            !modbus_lead_battery(s))return false;
-        /* The 3KU exposes holding and timeout settings as whole hours. */
-        if((index==28 || index==29) && (value<60 || value>900 || value%60U))return false;
+        /* WF_BAT holding time is in whole hours. The 6KU timeout has
+         * no verified conversion and must not inherit the 3KU encoding. */
+        if(six && index==29)return false;
+        if((index==28 || index==29) && (value>900 || value%60U || (!six && !value)))return false;
     }
     if(wire && (index==1 || index==10)) {
         if(value%10U)return false;
@@ -556,6 +658,7 @@ bool full_mb_make_write(const panel_snapshot_t *s,uint16_t index,uint16_t value,
     }
     if(!panel_setting_allowed(s,reg,raw))return false;
     memset(command,0,sizeof(*command));command->type=PANEL_CMD_WRITE;
+    command->require_opposite_output=panel_power_changes_output(reg,raw);
     command->address=reg;command->value=raw;return true;
 }
 

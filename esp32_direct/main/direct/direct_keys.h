@@ -5,6 +5,9 @@
 
 /* Call once before display initialization; events remain buffered during draws. */
 esp_err_t direct_keys_init(void);
+/* Wait for the next edge without consuming it, bounded by the display tick. */
+void direct_keys_wait_ms(uint32_t timeout_ms);
+bool direct_keys_pending(void);
 /* Never blocks; returns 0 when the queue is empty. */
 uint8_t direct_keys_get_event(void);
 /* The timestamp is captured by the scanner, independent of rendering latency. */

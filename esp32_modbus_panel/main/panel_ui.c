@@ -1,4 +1,8 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "panel_ui.h"
+#include "panel_build_options.h"
 #include "panel_key_labels.h"
 #include "panel_catalog.h"
 #include "direct_key_codec.h"
@@ -7,6 +11,7 @@
 #include "panel_theme.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const char *const menus[]={"运行参数","故障告警","参数设置","开关机","通信配置","通信诊断"};
 static const uint32_t bauds[]={1200,2400,4800,9600,19200,38400,57600,115200};
@@ -55,6 +60,7 @@ void panel_ui_sync(panel_ui_t *u,const panel_snapshot_t *s)
     const panel_result_t *receipt=u->pending?panel_result_find(s,u->pending_sequence):NULL;
     bool own_config=u->pending && u->pending_type==PANEL_CMD_CONFIG && receipt && receipt->state!=PANEL_WRITE_REJECTED;
     if(u->context_seen && u->context_generation!=s->context_generation && !own_config){
+        u->scan_offer=0;
         bool uncertain=u->pending && u->pending_type==PANEL_CMD_WRITE;
         if(u->model_setup){u->page=PANEL_PAGE_SETTINGS;u->selected=u->model_return_selected;}
         u->pending=false;u->editing=false;u->review=false;u->blocked=false;u->model_setup=false;
@@ -110,6 +116,14 @@ void panel_ui_sync(panel_ui_t *u,const panel_snapshot_t *s)
         else if(u->pending_type==PANEL_CMD_SCAN || u->pending_type==PANEL_CMD_SCAN_CANCEL){
             uint8_t found=receipt->scan_found;
             if(receipt->state==PANEL_WRITE_REJECTED)snprintf(u->message,sizeof(u->message),"搜索中断，请重试");
+            else if(u->pending_type==PANEL_CMD_SCAN && u->selected==5 && u->page==PANEL_PAGE_COMM){
+                bool unique=found && found<=9 && s->scan_matches==(1U<<(found-1)) && s->scan_found==found;
+                if(unique && s->config.address!=found){
+                    u->scan_offer=found;
+                    snprintf(u->message,sizeof(u->message),"%s","请确认目标地址");
+                }else snprintf(u->message,sizeof(u->message),"%s",unique?"当前地址已通过验证":
+                    s->scan_matches?"请核对地址，配置不变":"未找到匹配的 6KU");
+            }
             else if(found)snprintf(u->message,sizeof(u->message),"搜索结束，找到地址%u",found);
             else if(u->pending_type==PANEL_CMD_SCAN_CANCEL)snprintf(u->message,sizeof(u->message),"已停止搜索");
             else snprintf(u->message,sizeof(u->message),"搜索结束，未找到从机");
@@ -189,14 +203,20 @@ static unsigned move_page(unsigned selected,unsigned count,unsigned rows,int dir
     return next<count?next:count-1;
 }
 
-static unsigned alarm_pages(const panel_snapshot_t *s)
+static unsigned alarm_pages(const panel_ui_t *u,const panel_snapshot_t *s)
 {
     unsigned count=0;
+    for(unsigned bit=0;bit<PANEL_ALARM_LOCAL_COUNT;bit++)
+        count+=(u->local_alarms>>bit)&1U;
     for(unsigned reg=0x46;reg<=0x49;reg++){
         uint16_t bits=0;panel_value(s,(uint16_t)reg,&bits);
         while(bits){count+=bits&1U;bits>>=1;}
     }
     return count?(count+4U)/5U:1U;
+}
+static unsigned alarm_history_pages(const panel_ui_t *u)
+{
+    return u->alarm_history && u->alarm_history->count?u->alarm_history->count:1U;
 }
 
 static bool current_setting(const panel_snapshot_t *s,const panel_setting_t *setting,uint16_t *value)
@@ -287,7 +307,7 @@ static const char *setting_help(uint16_t address)
     case 0x411e:return "选择逆变器与电池的通信协议";
     case 0x411f:return "设置逆变器通信使用的电池地址";
     case 0x4123:return "远程开启或关闭逆变器";
-    case 0x4125:return "控制逆变器屏幕自动关闭";
+    case 0x4125:return "同步面板自动息屏开关";
     case 0x4127:return "温度恢复后可自动重启";
     case 0x4128:return "过载恢复后可自动重启";
     case 0x4129:return "过载时允许切换到市电旁路";
@@ -296,7 +316,7 @@ static const char *setting_help(uint16_t address)
     case 0x412c:return "继电器接通后启用软启动";
     case 0x412d:return "电池开路时发出告警";
     case 0x4130:return "控制逆变器蜂鸣器是否静音";
-    case 0x4131:return "允许逆变器界面自动返回首页";
+    case 0x4131:return "无操作60秒返回面板首页";
     case 0x4132:return "主输入电源变化时发出告警";
     case 0x4142:return "限制电池放电的最大电流";
     case 0x414b:return "电量降到此值时关闭输出 2";
@@ -438,6 +458,7 @@ static bool commit_setting(panel_ui_t *u,const panel_snapshot_t *s,panel_command
         snprintf(u->message,sizeof(u->message),"%s",reason);return false;
     }
     out->type=PANEL_CMD_WRITE;out->address=reg;out->value=u->draft;
+    out->require_opposite_output=panel_power_changes_output(reg,u->draft);
     return send_command(u,s,out);
 }
 
@@ -465,10 +486,16 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
     u->show_recovery=false;
     const int direction=(key==DIRECT_KEY_DOWN || key==DIRECT_KEY_RIGHT)?1:-1;
     if(u->review){
-        if(key==DIRECT_KEY_BACK){u->review=false;return false;}
+        if(key==DIRECT_KEY_BACK){u->review=false;u->scan_offer=0;return false;}
         if(key!=DIRECT_KEY_ENTER)return false;
         if(u->page==PANEL_PAGE_COMM){
-            if(u->selected==4)out->type=PANEL_CMD_SCAN;
+            if(u->selected==5 && u->scan_offer){
+                uint8_t id=u->scan_offer;u->scan_offer=0;
+                if(id>9 || s->scan_matches!=(1U<<(id-1)) || s->scan_found!=id || s->scanning){
+                    u->review=false;return false;
+                }
+                out->type=PANEL_CMD_CONFIG;out->config=s->config;out->config.address=id;
+            }else if(u->selected>=4){out->type=PANEL_CMD_SCAN;out->deep_scan=u->selected==5;}
             else {out->type=PANEL_CMD_CONFIG;out->config=u->comm_draft;}
             return send_command(u,s,out);
         }
@@ -484,7 +511,7 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
             if(u->model_setup && u->comm_draft.profile_override==PANEL_PROFILE_UNKNOWN){
                 snprintf(u->message,sizeof(u->message),"请按铭牌选择实际机型");return false;
             }
-            if(u->page!=PANEL_PAGE_COMM && u->draft==0xffff){
+            if(u->page==PANEL_PAGE_SETTINGS && u->draft==0xffff){
                 snprintf(u->message,sizeof(u->message),"请先用方向键选择拟设值");return false;
             }
             if(u->page==PANEL_PAGE_SETTINGS)return commit_setting(u,s,out);
@@ -494,7 +521,11 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
         else adjust_setting(u,s,-direction,key==DIRECT_KEY_UP || key==DIRECT_KEY_DOWN);
         return false;
     }
+    if(u->scan_offer && key!=DIRECT_KEY_ENTER)u->scan_offer=0;
     if(key==DIRECT_KEY_BACK){
+        if(u->page==PANEL_PAGE_ALARM_HISTORY){
+            u->page=PANEL_PAGE_ALARMS;u->selected=0;return false;
+        }
         if(u->model_setup){
             u->model_setup=false;u->page=PANEL_PAGE_SETTINGS;u->selected=u->model_return_selected;u->blocked=true;
             return false;
@@ -519,6 +550,7 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
         if(key==DIRECT_KEY_ENTER){
             static const panel_page_t pages[]={PANEL_PAGE_DETAIL_GROUPS,PANEL_PAGE_ALARMS,PANEL_PAGE_SETTING_GROUPS,PANEL_PAGE_POWER,PANEL_PAGE_COMM,PANEL_PAGE_DIAG};
             if(u->selected<6)u->page=pages[u->selected];
+            if(u->page==PANEL_PAGE_DIAG)u->detail=0;
             u->selected=0;
         }else u->selected=(uint16_t)move(u->selected,6,direction);
         break;
@@ -541,7 +573,11 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
             u->selected=(uint16_t)move_grid(u->selected,PANEL_DETAIL_PAGES,PANEL_DETAIL_COLUMNS,key);
         break;
     case PANEL_PAGE_ALARMS:
-        if(key!=DIRECT_KEY_ENTER)u->selected=(uint16_t)step_page(u->selected,alarm_pages(s),direction);
+        if(key==DIRECT_KEY_ENTER){u->page=PANEL_PAGE_ALARM_HISTORY;u->selected=0;}
+        else u->selected=(uint16_t)step_page(u->selected,alarm_pages(u,s),direction);
+        break;
+    case PANEL_PAGE_ALARM_HISTORY:
+        if(key!=DIRECT_KEY_ENTER)u->selected=(uint16_t)step_page(u->selected,alarm_history_pages(u),direction);
         break;
     case PANEL_PAGE_SETTINGS:{
         if(key==DIRECT_KEY_ENTER){
@@ -578,6 +614,12 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
     case PANEL_PAGE_POWER:
         if(key==DIRECT_KEY_ENTER){
             u->draft=power_request(u->selected);
+#ifdef PANEL_BMS_VOLTAGE_TEST
+            if(u->draft!=2){
+                snprintf(u->message,sizeof(u->message),"%s",u->language_en?"Test mode: OFF only":"测试版仅支持关机");
+                break;
+            }
+#endif
             if(panel_setting_allowed(s,0x4123,u->draft))u->review=true;
             else {
                 const char *reason=panel_setting_restriction(s,0x4123);
@@ -588,27 +630,40 @@ bool panel_ui_key(panel_ui_t *u,uint8_t key,const panel_snapshot_t *s,panel_comm
         break;
     case PANEL_PAGE_COMM:
         if(key==DIRECT_KEY_ENTER){
-            if(u->selected==4){u->review=true;return false;}
+            if(u->selected>=4){u->review=true;return false;}
             if(u->selected==3 && s->profile_locked){
                 snprintf(u->message,sizeof(u->message),"机型已由出厂锁定");return false;
             }
             u->comm_draft=s->config;u->editing=true;
-        }else u->selected=(uint16_t)move(u->selected,5,direction);
+        }else u->selected=(uint16_t)move(u->selected,6,direction);
         break;
     case PANEL_PAGE_DIAG:
-        if(key!=DIRECT_KEY_ENTER)u->detail=(uint8_t)step_page(u->detail,2,direction);
+        if(key==DIRECT_KEY_ENTER){
+            if(u->diag_pages>=13 && (!u->detail || u->detail>=10))u->detail=u->detail?0:10;
+        }else u->detail=(uint8_t)step_page(u->detail,u->diag_pages?u->diag_pages:2,direction);
         break;
     }
     return false;
+}
+
+static uint32_t display_max_age(void)
+{
+    return panel_display_timeout_ms(PANEL_FRESH_MS+1U)-1U;
+}
+
+static bool display_fresh(const panel_snapshot_t *s,uint16_t address)
+{
+    return panel_fresh_at_age(s,address,display_max_age());
 }
 
 static void number(const panel_snapshot_t *s,uint16_t address,unsigned divisor,bool signed_value,char *out,size_t size)
 {
     uint16_t raw;
     if(!panel_value(s,address,&raw)){snprintf(out,size,"--");return;}
+    if(address==0x84)raw=panel_reported_soc_tenths(s,raw);
     int32_t value=signed_value?(int16_t)raw:raw;
     uint32_t magnitude=(uint32_t)(value<0?-value:value);
-    const char *stale=panel_fresh(s,address)?"":"*";
+    const char *stale=display_fresh(s,address)?"":"*";
     if(divisor==10)snprintf(out,size,"%s%lu.%lu%s",value<0?"-":"",(unsigned long)(magnitude/10),(unsigned long)(magnitude%10),stale);
     else if(divisor==100)snprintf(out,size,"%s%lu.%02lu%s",value<0?"-":"",(unsigned long)(magnitude/100),(unsigned long)(magnitude%100),stale);
     else snprintf(out,size,"%ld%s",(long)value,stale);
@@ -679,7 +734,9 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
         }
         if(is_3ku && page==4)divisor=1;
         if(is_3ku && page==4 && (i==3 || i>=5))continue;
-        number(s,regs[page][i],divisor,(signed_fields[page]&(1U<<i))!=0,value,sizeof(value));
+        if(regs[page][i]==0x84 && u->have_live_soc && u->live_soc_tenths<=1000)
+            snprintf(value,sizeof(value),"%u.%u",u->live_soc_tenths/10,u->live_soc_tenths%10);
+        else number(s,regs[page][i],divisor,(signed_fields[page]&(1U<<i))!=0,value,sizeof(value));
         size_t end=strlen(value);
         bool stale=end && value[end-1]=='*';
         if(stale)value[end-1]=0;
@@ -691,7 +748,7 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
     if(page==0){
         int32_t power;
         bool fresh;
-        if(panel_grid_watts(s,&power,&fresh) && (power || is_3ku)){
+        if(panel_grid_watts_at_age(s,display_max_age(),&power,&fresh) && (power || is_3ku)){
             char watts[16];
             snprintf(watts,sizeof(watts),"%ld W",(long)(power<0?-power:power));
             detail_text(v,3,power==0?"市电功率":power<0?"向电网送电":"从电网取电",watts,!fresh);
@@ -700,7 +757,7 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
     if(is_3ku && page==2){
         uint32_t power;
         bool fresh;
-        if(panel_pv_watts(s,&power,&fresh)){
+        if(panel_pv_watts_at_age(s,display_max_age(),&power,&fresh)){
             char watts[16];
             snprintf(watts,sizeof(watts),"%lu W",(unsigned long)power);
             detail_text(v,6,"光伏总功率",watts,!fresh);
@@ -711,9 +768,9 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
         if(panel_value(s,0x85,&raw_power)){
             int power=(int16_t)raw_power;
             const char *label="电池功率";
-            bool power_fresh=panel_fresh(s,0x85);
+            bool power_fresh=display_fresh(s,0x85);
             /* V1.27 defines direction on current, not the power word. */
-            if(power_fresh && panel_fresh(s,0x81) && panel_value(s,0x81,&raw_current)){
+            if(power_fresh && display_fresh(s,0x81) && panel_value(s,0x81,&raw_current)){
                 int16_t current=(int16_t)raw_current;
                 if(current)label=current<0?"充电功率":"放电功率";
             }
@@ -725,13 +782,13 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
     if(page==5){
         uint16_t raw;
         bool known=panel_value(s,0x350,&raw);
-        detail_text(v,4,"发电机功能",known?((raw&(1U<<8))?"开启":"关闭"):"--",known && !panel_fresh(s,0x350));
+        detail_text(v,4,"发电机功能",known?((raw&(1U<<8))?"开启":"关闭"):"--",known && !display_fresh(s,0x350));
         static const char *const input[]={"未连接","连接异常","连接正常","未定义"};
         known=panel_value(s,0x43,&raw);
-        detail_text(v,5,"输入",known?input[(raw>>2)&3U]:"--",known && !panel_fresh(s,0x43));
+        detail_text(v,5,"输入",known?input[(raw>>2)&3U]:"--",known && !display_fresh(s,0x43));
         static const char *const paths[]={"未启用","充电","负载供电","充电与供电"};
         known=panel_value(s,0x44,&raw);
-        detail_text(v,6,"发电通路",known?paths[(raw>>2)&3U]:"--",known && !panel_fresh(s,0x44));
+        detail_text(v,6,"发电通路",known?paths[(raw>>2)&3U]:"--",known && !display_fresh(s,0x44));
     }
     if(page==7){
         static const uint16_t settings[]={0x4103,0x4102,0x4104,0x4107,0x4110};
@@ -744,7 +801,7 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
                 if(panel_setting_decode_current(s,settings[i],raw,&decoded))
                     panel_setting_format(s,settings[i],decoded,value,sizeof(value));
             }
-            detail_text(v,i,labels[page][i],value,known && !panel_fresh(s,regs[page][i]));
+            detail_text(v,i,labels[page][i],value,known && !display_fresh(s,regs[page][i]));
         }
         static const unsigned bits[]={1,3};
         static const char *const labels[]={"过温重启","过载转旁路"};
@@ -752,15 +809,14 @@ static void detail_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view
             uint16_t raw;
             bool known=panel_value(s,0x351,&raw);
             const char *value=known?((raw&(1U<<bits[i]))?"开启":"关闭"):"--";
-            detail_text(v,5+i,labels[i],value,known && !panel_fresh(s,0x351));
+            detail_text(v,5+i,labels[i],value,known && !display_fresh(s,0x351));
         }
     }
     snprintf(v->footer,sizeof(v->footer),"方向键换页  确认目录  返回");
 }
 
-static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v)
+static const char *inverter_alarm_name(bool is_3ku,bool fault,unsigned index)
 {
-    v->alarm_list=true;
     static const char *const faults[32]={"市电软启失败","母线过压","母线欠压","电池过流","过温","电池过压","电池软启故障","母线短路","逆变软启故障","逆变过压","逆变欠压","逆变短路","负功保护","过载故障","机型不匹配","无引导程序","程序烧录中","光伏反接","并机序号异常","并机通信异常","并机电池压差","并机市电压差","并机频率差","并机设置缺相","并机同步丢失","BMS故障","MCU故障","保留位","逆变负载异常","PV过压","保留位","保留位"};
     static const char *const warnings[32]={"电池未接","电池欠压","电池低压","充电器短路","保留位","电池过充","BMS丢失","过温预留","风扇堵转","存储故障","过载","发电机波形","PV能量弱","并机同步丢失","并机设置缺相","并机版本","并机通信异常","并机压差频差","低SOC关机","低SOC告警","并机电池压差","电池短路","电池低于启动","发电机过载","发电机欠压","发电机过压","CT连接异常","市电不稳定","电表通信失败","保留位","保留位","保留位"};
     static const char *const faults_3ku[32]={
@@ -771,7 +827,33 @@ static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
         [7]="过温",[11]="发电机掉电",[14]="并机配置不兼容",
         [20]="保留位",[21]="保留位",[22]="电池辅助电源故障",
         [23]="保留位",[24]="保留位",[25]="保留位",[26]="保留位",[27]="保留位",[28]="保留位"};
-    unsigned pages=alarm_pages(s),page=u->selected<pages?u->selected:pages-1;
+    const char *override=fault?faults_3ku[index]:warnings_3ku[index];
+    return is_3ku && override?override:(fault?faults[index]:warnings[index]);
+}
+
+static const char *local_alarm_name(unsigned bit)
+{
+    static const char *const names[PANEL_ALARM_LOCAL_COUNT]={
+        "逆变器通信中断","告警历史缺失","运行或告警数据缺失","告警队列初始化失败",
+        "告警存储写入失败","告警上报异常","告警时间未同步","市电欠压","市电过压","市电断电","市电欠频","市电过频",
+    };
+    return names[bit];
+}
+
+/* Preserve the stored code for replay and old history. W01-W32 belong
+ * to the raw warning registers. Panel-derived warnings follow those bits. */
+static void local_alarm_text(char *out,size_t size,unsigned code,bool current)
+{
+    const char *name=local_alarm_name(code-PANEL_ALARM_COMM);
+    if(code>=PANEL_ALARM_GRID_LOW)
+        snprintf(out,size,"W%02u %s",33U+code-PANEL_ALARM_GRID_LOW,name);
+    else snprintf(out,size,current?"面板 %04X %s":"%04X %s",code,name);
+}
+
+static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v)
+{
+    v->alarm_list=true;
+    unsigned pages=alarm_pages(u,s),page=u->selected<pages?u->selected:pages-1;
     unsigned total=0,current=0,shown=0,skip=page*5;
     uint16_t bits[4]={0};
     unsigned known=0,fresh=0;
@@ -784,8 +866,15 @@ static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
         }
     }
     snprintf(v->title,sizeof(v->title),"故障告警 %u/%u",page+1,pages);
-    snprintf(v->footer,sizeof(v->footer),"%s",known!=fresh?"方向键翻页  返回  历史仅供参考":"方向键翻页  返回退出");
-    if(!known){snprintf(v->rows[0],sizeof(v->rows[0]),"-- 尚未收到告警数据");return;}
+    snprintf(v->footer,sizeof(v->footer),"%s",known!=fresh?"方向键翻页  上次采样仅供参考":"方向键翻页  返回退出");
+    if(!known && !u->local_alarms){snprintf(v->rows[0],sizeof(v->rows[0]),"-- 尚未收到告警数据");return;}
+    for(unsigned bit=0;bit<PANEL_ALARM_LOCAL_COUNT;bit++){
+        if(!(u->local_alarms&(1U<<bit)))continue;
+        current++;
+        if(total++<skip || shown>=5)continue;
+        local_alarm_text(v->rows[2+shown],sizeof(v->rows[2+shown]),PANEL_ALARM_COMM+bit,true);
+        shown++;
+    }
     /* Put fresh alarms first, even when cached fault bits are still set. */
     for(unsigned stale=0;stale<2;stale++)for(unsigned i=0;i<4;i++){
         if(stale==((fresh>>i)&1U))continue;
@@ -793,11 +882,9 @@ static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
             if(!stale)current++;
             if(total++<skip || shown>=5)continue;
             unsigned index=(i%2)*16+bit;
-            const char *name=i<2?faults[index]:warnings[index];
-            const char *override=i<2?faults_3ku[index]:warnings_3ku[index];
-            if(panel_is_3ku(s) && override)name=override;
+            const char *name=inverter_alarm_name(panel_is_3ku(s),i<2,index);
             snprintf(v->rows[2+shown],sizeof(v->rows[2+shown]),"%s%c%02u %s",
-                stale?"历史 ":"",i<2?'F':'W',index+1,name);
+                stale?"上次 ":"",i<2?'F':'W',index+1,name);
             if(stale)v->stale_rows|=(uint8_t)(1U<<(2+shown));
             if(i<2)v->fault_rows|=(uint8_t)(1U<<(2+shown));
             shown++;
@@ -813,9 +900,70 @@ static void alarm_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
     }
     if(!total)snprintf(v->rows[2],sizeof(v->rows[2]),"%s",fresh==15?"未报告故障或告警":"当前告警状态待确认");
     else if(!shown)snprintf(v->rows[2],sizeof(v->rows[2]),"本页无条目，向上翻页");
-    if(!fresh)snprintf(v->subtitle,sizeof(v->subtitle),"历史数据，不能作为当前告警");
+    if(!known)snprintf(v->subtitle,sizeof(v->subtitle),"尚未收到告警数据");
+    else if(!fresh)snprintf(v->subtitle,sizeof(v->subtitle),"逆变器告警数据已过期");
     else if(fresh!=known)snprintf(v->subtitle,sizeof(v->subtitle),"部分告警数据已过期");
     else if(known!=15)snprintf(v->subtitle,sizeof(v->subtitle),"部分告警数据未收到");
+}
+
+static void alarm_time_text(uint32_t epoch,char out[24])
+{
+    struct tm local;
+#ifdef PANEL_USB_UNIFIED_RELEASE
+    /* Keep the fixed Beijing local time without a global TZ parser. */
+    const time_t stamp=(time_t)((int64_t)epoch+8*3600);
+#ifdef _WIN32
+    bool valid=epoch && gmtime_s(&local,&stamp)==0;
+#else
+    bool valid=epoch && gmtime_r(&stamp,&local)!=NULL;
+#endif
+#else
+    const time_t stamp=(time_t)epoch;
+#ifdef _WIN32
+    bool valid=epoch && localtime_s(&local,&stamp)==0;
+#else
+    bool valid=epoch && localtime_r(&stamp,&local)!=NULL;
+#endif
+#endif
+    if(!valid){snprintf(out,24,"时间未知");return;}
+    /* Fixed-width calendar fields avoid linking the complete strftime engine. */
+    snprintf(out,24,"%04u-%02u-%02u %02u:%02u:%02u",
+        (unsigned)(local.tm_year+1900)%10000U,(unsigned)(local.tm_mon+1)%100U,
+        (unsigned)local.tm_mday%100U,(unsigned)local.tm_hour%100U,
+        (unsigned)local.tm_min%100U,(unsigned)local.tm_sec%100U);
+}
+
+static void alarm_history_view(const panel_ui_t *u,panel_view_t *v)
+{
+    v->alarm_list=true;
+    const panel_alarm_history_view_t *history=u->alarm_history;
+    if(!history || !history->count){
+        snprintf(v->title,sizeof(v->title),"历史告警");
+        snprintf(v->rows[2],sizeof(v->rows[2]),"暂无历史告警");
+        return;
+    }
+    unsigned page=u->selected<history->count?u->selected:history->count-1U;
+    const panel_alarm_history_row_t *entry=&history->entries[page];
+    snprintf(v->title,sizeof(v->title),"历史告警 %u/%u",page+1U,(unsigned)history->count);
+    const unsigned code=entry->code;
+    if(code>=PANEL_ALARM_COMM && code<=PANEL_ALARM_GRID_OVER_HZ){
+        snprintf(v->rows[0],sizeof(v->rows[0]),"面板告警");
+        local_alarm_text(v->rows[2],sizeof(v->rows[2]),code,false);
+    }else{
+        const bool is_3ku=code>=0x5600U;
+        const unsigned offset=code-(is_3ku?0x5600U:0x4600U);
+        const unsigned index=((offset>>8)&1U)*16U+(offset&15U);
+        snprintf(v->rows[0],sizeof(v->rows[0]),"%s",entry->fault?"逆变器故障":"逆变器告警");
+        snprintf(v->rows[2],sizeof(v->rows[2]),"%c%02u %s",entry->fault?'F':'W',index+1U,
+            inverter_alarm_name(is_3ku,entry->fault,index));
+    }
+    char stamp[24];
+    alarm_time_text(entry->occurred,stamp);
+    snprintf(v->rows[3],sizeof(v->rows[3]),"发生 %s",stamp);
+    if(entry->closed){
+        alarm_time_text(entry->recovered,stamp);
+        snprintf(v->rows[4],sizeof(v->rows[4]),"恢复 %s",stamp);
+    }else snprintf(v->rows[4],sizeof(v->rows[4]),"尚未收到恢复");
 }
 
 static void key_labels(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v,
@@ -837,6 +985,8 @@ static void key_labels(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
         key[KEY_BACK]=KEY_CANCEL;
         if(!s->command_busy && (u->page!=PANEL_PAGE_SETTINGS || u->draft!=0xffff))
             key[KEY_ENTER]=u->review?KEY_SEND:u->page==PANEL_PAGE_SETTINGS?KEY_SAVE:KEY_OK;
+        if(u->review && u->page==PANEL_PAGE_COMM && !s->command_busy)
+            key[KEY_ENTER]=u->selected>=4 && !u->scan_offer?KEY_SCAN:KEY_SAVE;
         if(u->editing){
             key[KEY_LEFT]=KEY_PLUS;key[KEY_RIGHT]=KEY_MINUS;
             const panel_setting_t *setting=u->page==PANEL_PAGE_SETTINGS?panel_setting(u->selected):NULL;
@@ -846,12 +996,19 @@ static void key_labels(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
         }
         return;
     }
-    if(u->page==PANEL_PAGE_DETAILS || u->page==PANEL_PAGE_ALARMS || u->page==PANEL_PAGE_DIAG){
-        if(u->page!=PANEL_PAGE_ALARMS || alarm_pages(s)>1){
+    if(u->page==PANEL_PAGE_DETAILS || u->page==PANEL_PAGE_ALARMS ||
+       u->page==PANEL_PAGE_ALARM_HISTORY || u->page==PANEL_PAGE_DIAG){
+        if((u->page!=PANEL_PAGE_ALARMS || alarm_pages(u,s)>1) &&
+           (u->page!=PANEL_PAGE_ALARM_HISTORY || alarm_history_pages(u)>1)){
             key[KEY_LEFT]=key[KEY_UP]=KEY_PREV;
             key[KEY_DOWN]=key[KEY_RIGHT]=KEY_NEXT;
         }
+        if(u->page==PANEL_PAGE_DIAG && u->diag_pages>=13){
+            if(!u->detail)key[KEY_ENTER]=KEY_PARALLEL;
+            else if(u->detail>=10)key[KEY_ENTER]=KEY_INDEX;
+        }
         if(u->page==PANEL_PAGE_DETAILS)key[KEY_ENTER]=KEY_INDEX;
+        if(u->page==PANEL_PAGE_ALARMS)key[KEY_ENTER]=KEY_HISTORY;
         return;
     }
     if(u->page==PANEL_PAGE_SETTING_GROUPS || u->page==PANEL_PAGE_DETAIL_GROUPS){
@@ -871,9 +1028,15 @@ static void key_labels(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_
         if(!s->command_busy)key[KEY_ENTER]=
             access==PANEL_ACCESS_EDITABLE?KEY_EDIT:KEY_INFO;
     }else if(u->page==PANEL_PAGE_POWER){
-        if(!s->command_busy)key[KEY_ENTER]=panel_setting_allowed(s,0x4123,power_request(u->selected))?KEY_REVIEW:KEY_INFO;
+        if(!s->command_busy){
+            bool allowed=panel_setting_allowed(s,0x4123,power_request(u->selected));
+#ifdef PANEL_BMS_VOLTAGE_TEST
+            allowed=allowed && power_request(u->selected)==2;
+#endif
+            key[KEY_ENTER]=allowed?KEY_REVIEW:KEY_INFO;
+        }
     }else if(u->page==PANEL_PAGE_COMM){
-        if(!s->command_busy)key[KEY_ENTER]=u->selected==4?KEY_SCAN:KEY_EDIT;
+        if(!s->command_busy)key[KEY_ENTER]=u->scan_offer?KEY_REVIEW:u->selected>=4?KEY_SCAN:KEY_EDIT;
     }else key[KEY_ENTER]=KEY_OPEN;
 }
 
@@ -893,11 +1056,11 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
     case PANEL_PAGE_HOME:{
         char a[32],b[32];
         snprintf(v->title,sizeof(v->title),"逆变器控制面板");
-        snprintf(v->rows[0],sizeof(v->rows[0]),"运行: %s%s",run_state(s),panel_fresh(s,0x42)?"":"*");
+        snprintf(v->rows[0],sizeof(v->rows[0]),"运行: %s%s",run_state(s),display_fresh(s,0x42)?"":"*");
         number(s,0x50,10,true,a,sizeof(a));
         int32_t grid;
         bool fresh;
-        if(panel_grid_watts(s,&grid,&fresh))
+        if(panel_grid_watts_at_age(s,display_max_age(),&grid,&fresh))
             snprintf(b,sizeof(b),"%ld%s",(long)grid,fresh?"":"*");
         else snprintf(b,sizeof(b),"--");
         snprintf(v->rows[1],sizeof(v->rows[1]),"市电: %sV  %sW",a,b);
@@ -905,7 +1068,7 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
         if(panel_is_3ku(s)){
             uint32_t pv;
             bool fresh;
-            if(panel_pv_watts(s,&pv,&fresh))
+            if(panel_pv_watts_at_age(s,display_max_age(),&pv,&fresh))
                 snprintf(v->rows[2],sizeof(v->rows[2]),"光伏: %luW%s",(unsigned long)pv,fresh?"":"*");
         }
         number(s,0x80,10,true,a,sizeof(a));number(s,0x81,10,true,b,sizeof(b));
@@ -931,6 +1094,7 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
         break;
     }
     case PANEL_PAGE_ALARMS:alarm_view(u,s,v);break;
+    case PANEL_PAGE_ALARM_HISTORY:alarm_history_view(u,v);break;
     case PANEL_PAGE_SETTINGS:{
         v->illustration=u->setting_group;
         const panel_setting_t *setting=selected_setting;
@@ -1059,13 +1223,42 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
         snprintf(v->rows[3],sizeof(v->rows[3]),"%s: %s",s->profile_locked?"出厂机型":"机型",
             c->profile_override==PANEL_PROFILE_UNKNOWN?"自动 / 待确认":panel_profile_name(c->profile_override));
         snprintf(v->rows[4],sizeof(v->rows[4]),"只读搜索从机地址");
-        snprintf(v->rows[5],sizeof(v->rows[5]),"运行机型: %s",panel_profile_name(panel_effective_profile(s)));
-        if(s->scanning)snprintf(v->rows[6],sizeof(v->rows[6]),"搜索地址 %u/247",s->scan_address);
-        else if(s->scan_found)snprintf(v->rows[6],sizeof(v->rows[6]),"找到地址%u，请手动选择",s->scan_found);
+        bool en=u->language_en;
+        snprintf(v->rows[5],sizeof(v->rows[5]),"%s","6KU 并机深度搜索  1-9");
+        if(s->scanning && s->scan_round)
+            snprintf(v->rows[6],sizeof(v->rows[6]),"地址 %u/9   验证 %u/2",s->scan_address,s->scan_round);
+        else if(s->scanning)snprintf(v->rows[6],sizeof(v->rows[6]),"搜索地址 %u/247",s->scan_address);
+        else if(s->scan_matches){
+            size_t n=snprintf(v->rows[6],sizeof(v->rows[6]),"%s","匹配");
+            for(unsigned id=1;id<=9;id++)if(s->scan_matches&(1U<<(id-1))){
+                v->rows[6][n++]=' ';v->rows[6][n++]=(char)('0'+id);
+            }
+        }else if(s->scan_found)snprintf(v->rows[6],sizeof(v->rows[6]),"找到地址%u，请手动选择",s->scan_found);
         else if(panel_effective_profile(s)==PANEL_PROFILE_UNKNOWN)snprintf(v->rows[6],sizeof(v->rows[6]),"请核对铭牌，再确认机型");
+        else snprintf(v->rows[6],sizeof(v->rows[6]),"运行机型: %s",panel_profile_name(panel_effective_profile(s)));
         v->selected=u->selected;
         if(u->editing)snprintf(v->footer,sizeof(v->footer),"左右调整  确认复核  返回取消");
         if(u->review)snprintf(v->footer,sizeof(v->footer),"确认保存本机配置  返回编辑");
+        if(u->review && u->selected==5){
+            memset(v->rows,0,sizeof(v->rows));v->selected=-1;
+            snprintf(v->title,sizeof(v->title),"%s",u->scan_offer?(en?"Confirm address":"确认目标地址"):("6KU 并机深度搜索"));
+            snprintf(v->subtitle,sizeof(v->subtitle),"%lu  8%c1   /   FC03",(unsigned long)c->baud,"NEO"[c->parity]);
+            if(u->scan_offer){
+                if(s->scan_mode)snprintf(v->subtitle,sizeof(v->subtitle),"0045   %04X",s->scan_mode-1U);
+                else snprintf(v->subtitle,sizeof(v->subtitle),"0045   --");
+                snprintf(v->rows[0],sizeof(v->rows[0]),"6KU Parallel   2/2");
+                snprintf(v->rows[1],sizeof(v->rows[1]),en?"Current ID   %u":"当前地址   %u",s->config.address);
+                snprintf(v->rows[2],sizeof(v->rows[2]),en?"New target   %u":"目标地址   %u",u->scan_offer);
+                snprintf(v->rows[3],sizeof(v->rows[3]),"%s","仅保存面板通信地址");
+                snprintf(v->rows[4],sizeof(v->rows[4]),"%s","并机序号不变");
+            }else{
+                snprintf(v->rows[0],sizeof(v->rows[0]),"%s","只读搜索   地址 1-9");
+                snprintf(v->rows[1],sizeof(v->rows[1]),"0038   0042   0041 x4   0045");
+                snprintf(v->rows[2],sizeof(v->rows[2]),"%s","机型和状态验证   2 次");
+                snprintf(v->rows[3],sizeof(v->rows[3]),"%s",en?"Live polling pauses":"搜索期间暂停实时监测");
+                snprintf(v->rows[4],sizeof(v->rows[4]),"%s","返回停止   /   450 ms");
+            }
+        }
         if(u->review && u->selected==4){
             snprintf(v->rows[5],sizeof(v->rows[5]),"按当前波特率和校验搜索");
             snprintf(v->rows[6],sizeof(v->rows[6]),"搜索期间暂停实时监测");
@@ -1083,7 +1276,6 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
         break;
     }
     case PANEL_PAGE_DIAG:{
-        char a[32]="--",b[32]="--";uint16_t value;
         snprintf(v->title,sizeof(v->title),"通信诊断");
         if(u->detail%2){
             snprintf(v->title,sizeof(v->title),"主控升级只读诊断");
@@ -1102,16 +1294,22 @@ bool panel_ui_view(const panel_ui_t *u,const panel_snapshot_t *s,panel_view_t *v
             snprintf(v->footer,sizeof(v->footer),"左右切换诊断  返回退出");
             break;
         }
+        char a[8]="--",b[8]="--";uint16_t value;
+        const panel_uart_diagnostics_t *uart=&s->uart_diagnostics;
         if(panel_value(s,0x38,&value))snprintf(a,sizeof(a),"0x%04X%s",value,panel_fresh(s,0x38)?"":"*");
         if(panel_value(s,0x39,&value))snprintf(b,sizeof(b),"0x%04X%s",value,panel_fresh(s,0x39)?"":"*");
-        snprintf(v->rows[0],sizeof(v->rows[0]),"0x0038: %s",a);
-        snprintf(v->rows[1],sizeof(v->rows[1]),"0x0039: %s",b);
+        snprintf(v->rows[0],sizeof(v->rows[0]),"接线: 硬件反相");
+        snprintf(v->rows[1],sizeof(v->rows[1]),"0038 %s  0039 %s",a,b);
         snprintf(v->rows[2],sizeof(v->rows[2]),"候选机型: %s",panel_profile_name(s->detected_profile));
         snprintf(v->rows[3],sizeof(v->rows[3]),"轮询%lu  错误%lu",(unsigned long)s->polls,(unsigned long)s->errors);
-        snprintf(v->rows[4],sizeof(v->rows[4]),"写入0x%04X  异常0x%02X",s->write_address,s->exception);
-        snprintf(v->rows[5],sizeof(v->rows[5]),"识别地址定义存在版本差异");
-        if(s->scanning)snprintf(v->rows[6],sizeof(v->rows[6]),"搜索%u  找到%u",s->scan_address,s->scan_found);
-        else snprintf(v->rows[6],sizeof(v->rows[6]),"GPIO1 TX / GPIO0 RX");
+        snprintf(v->rows[4],sizeof(v->rows[4]),"CRC %lu  NAK %lu  EX %lu",
+            (unsigned long)uart->crc,(unsigned long)uart->nak,(unsigned long)uart->exception);
+        snprintf(v->rows[5],sizeof(v->rows[5]),"FRM %lu  BRK %lu  PAR %lu",
+            (unsigned long)uart->frame,(unsigned long)uart->breaks,(unsigned long)uart->parity);
+        snprintf(v->rows[6],sizeof(v->rows[6]),"FIFO %lu  BUF %lu",
+            (unsigned long)uart->fifo_overflow,(unsigned long)uart->buffer_full);
+        if(s->scanning)snprintf(v->subtitle,sizeof(v->subtitle),"搜索%u  找到%u",s->scan_address,s->scan_found);
+        else snprintf(v->subtitle,sizeof(v->subtitle),"GPIO1 TX / GPIO0 RX  INV OFF");
         snprintf(v->footer,sizeof(v->footer),"左右切换诊断  返回退出");
         break;
     }

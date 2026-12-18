@@ -40,3 +40,29 @@ int main(void){
 path=root/'tmp/time_transaction_test.c';path.write_text(test,encoding='utf-8');exe=path.with_suffix('.exe')
 subprocess.run([sys.argv[1],'-std=c11','-Wall','-Wextra','-Werror',str(path),'-o',str(exe)],check=True)
 subprocess.run([str(exe)],check=True)
+
+# Unified firmware does not install a global TZ. Exercise the actual formatter.
+ui=(root/'main/panel_ui.c').read_text(encoding='utf-8')
+formatter=ui[ui.index('static void alarm_time_text('):ui.index('static void alarm_history_view(')]
+clock_test = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <time.h>
+#define PANEL_USB_UNIFIED_RELEASE 1
+""" + formatter + r"""
+int main(void){
+ char buf[24];
+ alarm_time_text(0,buf);assert(!strcmp(buf,"时间未知"));
+ alarm_time_text(57600,buf);assert(!strcmp(buf,"1970-01-02 00:00:00"));
+ alarm_time_text(0xffffffffU,buf);assert(!strcmp(buf,"2106-02-07 14:28:15"));
+ puts("PASS unified alarm clock: missing, Beijing rollover and uint32 epoch");
+}
+"""
+clock_src=root/'tmp/parallel_clock_test.c'
+clock_src.write_text(clock_test,encoding='utf-8')
+clock_exe=clock_src.with_suffix('.exe')
+subprocess.run([sys.argv[1],'-std=c11',str(clock_src),'-o',str(clock_exe)],check=True)
+subprocess.run([str(clock_exe)],check=True)
